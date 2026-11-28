@@ -9,6 +9,28 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-11-28
+
+### Added
+
+- On arm64 a call to `_objc_msgSend$<selector>`, which clang leaves to the linker, gets a synthesized stub in `__objc_stubs`, a selector reference in `__objc_selrefs` and a method name in `__objc_methname`, as ld64 and lld make them, and collection drops the three where no kept code calls the stub. `mink.catalog.os.Host` gains a `runtime` list, read by `mink.catalog.os.runtime_of`, naming `_objc_msgSend` and the stub prefix on darwin. Breaking: a `Host` literal states `runtime` and `runtime_count` (#776).
+
+### Changed
+
+- Breaking: a merged section is cut into entries that lie end to end. `mink.model.section.Entry` and its `padding` are removed, and the `cut` of `mink.model.section.Entries` takes no alignment and returns the entry's size (#775).
+- Breaking: a Mach-O naming row (`mink.format.macho.neutral.naming.Row`) states `image`, the section type an image writes where it differs from an object's, and `objects`, the attributes only a relocatable object carries (#780).
+- Breaking: a reference past the end of a merged section is refused ("a place lies past the end of a merged section"), as lld refuses it (#775).
+- Breaking: a Mach-O difference whose two sides are both named by a section is refused, and so is one whose subtracting side is named by a section the link cuts into entries, as lld refuses both (#774).
+- Breaking: on x86_64 a call through an `_objc_msgSend$` stub is refused, saying to rebuild the archive without `-fobjc-msgsend-selector-stubs`, since mink makes selector stubs on arm64 only (#776).
+
+### Fixed
+
+- A Mach-O literal section, such as `__cstring`, that holds a named local symbol, as clang makes for a `static const char x[]`, no longer sends every later reference into the section to the wrong string. Each such reference was resolved from the symbol plus its raw offset, without mapping it through the merged strings. Every earlier release could link wrong string pointers from C or Objective-C archives on macOS, mainly on Intel, with no error. Objects made by mach have no literal sections and were never affected (#777).
+- An empty string in a merged string section, a lone terminator after another string's, is an entry of its own, where it was taken as padding and a reference to it was refused with "a place lies in no entry of a merged section". This holds for Mach-O cstring sections and ELF `SHF_MERGE|SHF_STRINGS` alike (#775).
+- A Mach-O difference, a `SUBTRACTOR` record then an `UNSIGNED` one, whose adding side names a section, as clang's relative lookup tables emit, links, where it was refused (#774).
+- An arm64 archive whose Objective-C calls go through `_objc_msgSend$<selector>` stubs links, where each such call was an undefined symbol (#776).
+- A Mach-O image writes each output section's type and attributes as ld64 does: `S_CSTRING_LITERALS`, `S_4BYTE_LITERALS`, `S_8BYTE_LITERALS`, `S_16BYTE_LITERALS` and `S_LITERAL_POINTERS` for merged sections, `S_ATTR_NO_DEAD_STRIP` where an input asked for it, and `__eh_frame` without the attributes only an object carries, where every typed section was written `S_REGULAR` with its inputs' attributes dropped. The fields the loader reads were already right, so no image failed to load (#780).
+
 ## [0.2.0] - 2026-11-27
 
 ### Added
