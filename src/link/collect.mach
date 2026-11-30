@@ -74,6 +74,7 @@ use mink.link.resolve.Binding;
 use mink.link.resolve.Resolved;
 use mink.lower.unwind.parse;
 use mink.lower.unwind.parse.Framed;
+use mink.model.dwarf;
 use mink.model.group;
 use mink.model.object;
 use mink.model.object.Entry;
@@ -312,6 +313,7 @@ rec Bridged {
 # common:     it is a CIE, which FDEs of other inputs may share
 # same:       the earlier identical CIE that stands in for it, NONE for none
 # gone:       it is a copy resolution discarded, which never lives
+# role:       for a DWARF contribution, the part it plays, 0 for anything else
 rec Atom {
     sec:        u32;
     start:      u64;
@@ -329,6 +331,17 @@ rec Atom {
     common:     bool;
     same:       u32;
     gone:       bool;
+    role:       dwarf.Role;
+}
+
+# a DWARF contribution that lives while an atom does, one row of the many a
+# contribution may live through
+# ---
+# owner:     the atom it lives through
+# dependent: the contribution
+rec Tie {
+    owner:     u32;
+    dependent: u32;
 }
 
 # the CIE an FDE names: the offset of its field and of the CIE
@@ -386,6 +399,7 @@ rec Context {
     rings:   Vector[u32];
     bridged: Table[Bridged];
     named:   Vector[u32];
+    ties:    Vector[Tie];
 }
 
 # an empty live record whose storage is drawn from `a`
@@ -417,6 +431,7 @@ pub fun run(in: *In, out: *Live) err[Fail] {
         rings:   vector.init[u32](a),
         bridged: table.init[Bridged](a),
         named:   vector.init[u32](a),
+        ties:    vector.init[Tie](a),
     };
     val err_collect: err[Fail] = collect(?c);
     val err_drop:    err[Fail] = context_dnit(?c);
@@ -496,6 +511,8 @@ fun collect(c: *Context) err[Fail] {
     if (sel err_atomize.err) { ret err_atomize; }
     val err_link_owners: err[Fail] = link_owners(c);
     if (sel err_link_owners.err) { ret err_link_owners; }
+    val err_tie_units: err[Fail] = tie_units(c);
+    if (sel err_tie_units.err) { ret err_tie_units; }
     val err_ring_groups: err[Fail] = ring_groups(c);
     if (sel err_ring_groups.err) { ret err_ring_groups; }
     val err_index_bridges: err[Fail] = index_bridges(c);
@@ -522,6 +539,7 @@ fun context_dnit(c: *Context) err[Fail] {
     err_first = fail.kept(err_first, vectors.dnit[u32](?c.work));
     err_first = fail.kept(err_first, table.dnit[Bridged](?c.bridged));
     err_first = fail.kept(err_first, vectors.dnit[u32](?c.named));
+    err_first = fail.kept(err_first, vectors.dnit[Tie](?c.ties));
     ret fail.kept(err_first, vectors.dnit[u32](?c.rings));
 }
 
@@ -576,13 +594,13 @@ fun section_size(o: *Object, s: *Section) u64 {
 
 # a section retained whatever references it: by the output kind keeping
 # everything, by its retain flag, by a role the loader runs or reads, or by
-# describing code without living with another section, since references
-# from debug information mark nothing and so no other disposition lets it
-# live
+# describing code without living with another section or being cut into
+# contributions, since references from debug information mark nothing and so
+# no other disposition lets it live
 fun retained(c: *Context, s: *Section) bool {
-    if (output.has(c.in.kind, output.KEEPS))                                         { ret true; }
-    if ((s.flags & section.RETAIN) != 0)                                             { ret true; }
-    if (section.describes(s.kind) && !section.treats(s.disposition, section.FOLLOW)) { ret true; }
+    if (output.has(c.in.kind, output.KEEPS))                                                                                                  { ret true; }
+    if ((s.flags & section.RETAIN) != 0)                                                                                                      { ret true; }
+    if (section.describes(s.kind) && !section.treats(s.disposition, section.FOLLOW) && !section.treats(s.disposition, section.CONTRIBUTIONS)) { ret true; }
     ret (s.kind.roles & section.RETAINED) != 0;
 }
 
@@ -943,11 +961,12 @@ fun atomize(c: *Context) err[Fail] {
             for {
                 vector.clear[Atom](?c.trial);
                 var res_cut: res[bool, Fail] = res[bool, Fail].ok{true};
-                if (section.treats(d, section.CUT))   { res_cut = records(c, i); }
-                or (section.treats(d, section.ATOMS)) { res_cut = split(c, i); }
-                if (sel res_cut.err)                  { ret err[Fail].err{res_cut.err}; }
-                if (res_cut.ok)                       { brk; }
-                if (d.fallback == nil)                { ret err[Fail].err{fail.internal("a disposition that can fail has no fallback")}; }
+                if (section.treats(d, section.CUT))           { res_cut = records(c, i); }
+                or (section.treats(d, section.CONTRIBUTIONS)) { res_cut = contributions(c, i); }
+                or (section.treats(d, section.ATOMS))         { res_cut = split(c, i); }
+                if (sel res_cut.err)                          { ret err[Fail].err{res_cut.err}; }
+                if (res_cut.ok)                               { brk; }
+                if (d.fallback == nil)                        { ret err[Fail].err{fail.internal("a disposition that can fail has no fallback")}; }
                 d = d.fallback;
             }
             val s: *Sec = sec_at(c, i);
@@ -1096,6 +1115,54 @@ fun record(c: *Context, i: u32, r: *Reader, off: *u64) res[bool, Fail] {
     if (sel err_try_atom.err) { ret res[bool, Fail].err{err_try_atom.err}; }
     @off = rec.end;
     ret res[bool, Fail].ok{true};
+}
+
+# one atom per DWARF contribution, each running from its unit length to the
+# end that length states, and playing the part its section's name gives it.
+# false when the section has no such part or its contributions cannot be read
+fun contributions(c: *Context, i: u32) res[bool, Fail] {
+    val s: Sec      = @sec_at(c, i);
+    val o: *Object  = input.object_of(c.in.inputs, s.at.input);
+    val x: *Section = object.section_at(o, s.at.section);
+    if (sel x.contents.zero) { ret res[bool, Fail].ok{false}; }
+    if (sel x.name.none)     { ret res[bool, Fail].ok{false}; }
+    val role: opt[dwarf.Role] = dwarf.role_of(object.name_of(o, x.name.some));
+    if (sel role.none) { ret res[bool, Fail].ok{false}; }
+    val b:   Bytes  = object.bytes(o, ?x.contents);
+    var r:   Reader = reader.make(name_of(c, s.at.input), b.data, b.len, o.target.arch.order);
+    var off: u64    = 0;
+    for (off < s.size) {
+        val res_end: res[opt[u64], Fail] = contribution_end(?r, off, s.size);
+        if (sel res_end.err)     { ret res[bool, Fail].err{res_end.err}; }
+        if (sel res_end.ok.none) { ret res[bool, Fail].ok{false}; }
+        val end:          u64       = res_end.ok.some;
+        val err_try_atom: err[Fail] = try_atom(c, Atom{sec: i, start: off, end: end, cover: end, role: role.some});
+        if (sel err_try_atom.err) { ret res[bool, Fail].err{err_try_atom.err}; }
+        off = end;
+    }
+    ret res[bool, Fail].ok{true};
+}
+
+# where the contribution at `off` of a section of `size` bytes ends, by its
+# unit length in the 32 or 64-bit format, none when it is not one
+fun contribution_end(r: *Reader, off: u64, size: u64) res[opt[u64], Fail] {
+    if (size - off < 4) { ret res[opt[u64], Fail].ok{opt[u64].none{}}; }
+    val res_seek: res[usize, Fail] = reader.seek(r, off);
+    if (sel res_seek.err) { ret res[opt[u64], Fail].err{res_seek.err}; }
+    val res_short: res[u32, Fail] = reader.u32(r);
+    if (sel res_short.err) { ret res[opt[u64], Fail].err{res_short.err}; }
+    var length: u64 = res_short.ok::u64;
+    var head:   u64 = 4;
+    if (res_short.ok == 0xffff_ffff) {
+        if (size - off < 12) { ret res[opt[u64], Fail].ok{opt[u64].none{}}; }
+        val res_long: res[u64, Fail] = reader.u64(r);
+        if (sel res_long.err) { ret res[opt[u64], Fail].err{res_long.err}; }
+        length = res_long.ok;
+        head   = 12;
+    }
+    or (res_short.ok >= 0xffff_fff0) { ret res[opt[u64], Fail].ok{opt[u64].none{}}; }
+    if (length > size - off - head)  { ret res[opt[u64], Fail].ok{opt[u64].none{}}; }
+    ret res[opt[u64], Fail].ok{opt[u64].some{off + head + length}};
 }
 
 # the index among the `n` atoms at `atoms`, ordered by start, of the one
@@ -1263,6 +1330,109 @@ fun own_sections(c: *Context) err[Fail] {
     ret err[Fail].ok{};
 }
 
+fun tie_order(a: *Tie, b: *Tie) i64 {
+    if (a.owner < b.owner) { ret -1; }
+    if (a.owner > b.owner) { ret 1; }
+    ret 0;
+}
+
+# tie each DWARF contribution to what it lives through: a unit to the code at
+# each address it holds, its own and those the tables it names hold for it,
+# a contribution a unit names to the unit, and an index to the units it
+# names. one holding an address in a section resolution discarded is owned
+# by what discarded it, so it lives only through another tie, and one tied
+# to nothing is a root
+fun tie_units(c: *Context) err[Fail] {
+    var a: u32 = 0;
+    for (a::usize < vector.length[Atom](?c.atoms)) {
+        if (atom_at(c, a).role != 0) {
+            val err_tied: err[Fail] = tie_contribution(c, a);
+            if (sel err_tied.err) { ret err_tied; }
+        }
+        a = a + 1;
+    }
+    sort.sort_by[Tie](c.ties.data, vector.length[Tie](?c.ties), tie_order);
+    ret err[Fail].ok{};
+}
+
+fun tie_contribution(c: *Context, a: u32) err[Fail] {
+    val at:       Atom       = @atom_at(c, a);
+    val role:     dwarf.Role = at.role;
+    val err_held: err[Fail]  = tie_addresses(c, a, a);
+    if (sel err_held.err) { ret err_held; }
+    var i: u32 = site_from(c, at.sec, at.start);
+    for (i < sec_at(c, at.sec).site_first + sec_at(c, at.sec).site_count && c.sites.data[i].offset < at.end) {
+        val res_target: res[Reach, Fail] = target(c, i, false);
+        if (sel res_target.err) { ret site_failed(c, i, res_target.err); }
+        i = i + 1;
+        if (!sel res_target.ok.at) { cnt; }
+        val to: Spot = res_target.ok.at;
+        if (!section.treats(sec_at(c, to.sec).disposition, section.CONTRIBUTIONS)) { cnt; }
+        val named: u32 = atom_holding(c, to.sec, to.offset);
+        if (named == a || atom_at(c, named).role == 0) { cnt; }
+        if (role == dwarf.UNIT) {
+            val err_tied: err[Fail] = tie_unit(c, a, named);
+            if (sel err_tied.err) { ret err_tied; }
+            if (atom_at(c, named).role == dwarf.TABLE) {
+                val err_lent: err[Fail] = tie_addresses(c, named, a);
+                if (sel err_lent.err) { ret err_lent; }
+            }
+        }
+        or (role == dwarf.INDEX && atom_at(c, named).role == dwarf.UNIT) {
+            val err_tied: err[Fail] = tie_unit(c, named, a);
+            if (sel err_tied.err) { ret err_tied; }
+        }
+    }
+    ret err[Fail].ok{};
+}
+
+# tie the contribution `to` to the code at each address the contribution
+# `holder` holds
+fun tie_addresses(c: *Context, holder: u32, to: u32) err[Fail] {
+    val at: Atom = @atom_at(c, holder);
+    var i:  u32  = site_from(c, at.sec, at.start);
+    for (i < sec_at(c, at.sec).site_first + sec_at(c, at.sec).site_count && c.sites.data[i].offset < at.end) {
+        val res_target: res[Reach, Fail] = target(c, i, false);
+        if (sel res_target.err) { ret site_failed(c, i, res_target.err); }
+        i = i + 1;
+        if (sel res_target.ok.gone) { atom_at(c, to).owned = true; }
+        or (sel res_target.ok.at) {
+            val spot: Spot = res_target.ok.at;
+            if (!describes_at(c, spot.sec)) {
+                val err_tied: err[Fail] = tie_unit(c, atom_holding(c, spot.sec, spot.offset), to);
+                if (sel err_tied.err) { ret err_tied; }
+            }
+        }
+    }
+    ret err[Fail].ok{};
+}
+
+# whether the section `i` only describes code
+fun describes_at(c: *Context, i: u32) bool {
+    val s: *Sec = sec_at(c, i);
+    ret section.describes(object.section_at(input.object_of(c.in.inputs, s.at.input), s.at.section).kind);
+}
+
+# the contribution `dependent` lives while the atom `owner` does
+fun tie_unit(c: *Context, owner: u32, dependent: u32) err[Fail] {
+    atom_at(c, dependent).owned = true;
+    val err_pushed: err[Fail] = vectors.push[Tie](?c.ties, Tie{owner: owner, dependent: dependent});
+    if (sel err_pushed.err) { ret err[Fail].err{err_pushed.err}; }
+    ret err[Fail].ok{};
+}
+
+# the first tie of the atom `a`, past every tie when it has none
+fun ties_from(c: *Context, a: u32) usize {
+    var lo: usize = 0;
+    var hi: usize = vector.length[Tie](?c.ties);
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        if (c.ties.data[mid].owner < a) { lo = mid + 1; }
+        or                              { hi = mid; }
+    }
+    ret lo;
+}
+
 # ring the present members of every group that is not associative, so that
 # reaching one reaches them all
 fun ring_groups(c: *Context) err[Fail] {
@@ -1408,7 +1578,7 @@ fun mark_roots(c: *Context) err[Fail] {
             val err_mark_section: err[Fail] = mark_section(c, i);
             if (sel err_mark_section.err) { ret err_mark_section; }
         }
-        or (s.present && (section.treats(s.disposition, section.CUT) || (!c.in.collects && !section.treats(s.disposition, section.FOLLOW)))) {
+        or (s.present && (section.treats(s.disposition, section.CUT) || section.treats(s.disposition, section.CONTRIBUTIONS) || (!c.in.collects && !section.treats(s.disposition, section.FOLLOW)))) {
             var a: u32 = s.atom_first;
             for (a < s.atom_first + s.atom_count) {
                 if (!atom_at(c, a).owned) {
@@ -1497,6 +1667,12 @@ fun propagate(c: *Context) err[Fail] {
             val err_mark: err[Fail] = mark(c, d);
             if (sel err_mark.err) { ret err_mark; }
             d = atom_at(c, d).sibling;
+        }
+        var t: usize = ties_from(c, a);
+        for (t < vector.length[Tie](?c.ties) && c.ties.data[t].owner == a) {
+            val err_mark: err[Fail] = mark(c, c.ties.data[t].dependent);
+            if (sel err_mark.err) { ret err_mark; }
+            t = t + 1;
         }
         val err_reach_from: err[Fail] = reach_from(c, at);
         if (sel err_reach_from.err) { ret err_reach_from; }
