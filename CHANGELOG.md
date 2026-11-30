@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
+### Changed
+
+- A debug link drops the DWARF of code collection drops. Every DWARF section with headers is cut into its contributions (`mink.model.dwarf`, the `units` disposition): a unit lives while any address it holds does, its own or one the tables it names hold for it, a table while a unit naming it does, and an index while a unit it names does, while one tied to nothing is kept. A std hello world's debug image is 54 KiB again where it had grown to 386 KiB since #752, and gdb no longer meets the dead subprograms it asserted on in an image that loads address 0 (#756).
+- A section symbol whose bytes collection cut names where its section's surviving bytes start, and lies in the output section its section landed in, so a reference by it lands on the byte it names (#756).
+
+### Removed
+
+- **Breaking:** `mink.lower.DwarfInfo.owned` and the lowering's path that wrote each unit's contributions as sections of their own, which no format took since #752 (#756).
+
 ## [0.3.1] - 2026-11-29
 
 ### Fixed
