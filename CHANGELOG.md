@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-11-29
+
+### Fixed
+
+- A dead absolute address in debug information takes the tombstone its section keys: 1 in the pre-5 `.debug_ranges` and `.debug_loc` lists, where 0, 0 ends a list, and 0 in every other debug section, where every bit was set everywhere. gdb asserted on a DWARF 5 subprogram whose `DW_AT_low_pc` was all ones and whose `DW_AT_high_pc` length wrapped below it, so it could not set a breakpoint in a debug image of code the link had dropped from. `mink.reloc.engine.tombstone` takes the value it writes, signed at the field's width (#785).
+
 ## [0.3.0] - 2026-11-28
 
 ### Added
