@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+### Added
+
+- The `runtime functions` section kind (`mink.model.section.RUNTIME_FUNCTIONS`) and its `RUNTIME` role, for the tables of functions a language runtime walks between bounds of its own, which collection retains. COFF reads the C runtime's `.CRT$XI` (C initializers), `.CRT$XP` (pre-terminators), `.CRT$XT` (terminators) and `.CRT$XD` (thread-local initializers) sections as the kind, which joins read-only data. No one name writes a nameless section of it (#799).
+
+### Changed
+
+- A PE image lays its C++ initializers (`init_array`, `.CRT$XC`) into read-only data with the C runtime's other tables, so every table lies in one read-only `.CRT` in group order, where the initializers had an output section of their own also named `.CRT` (#799).
+
+### Fixed
+
+- A C initializer, pre-terminator, terminator or thread-local initializer a COMDAT holds survives collection and runs, where it was dropped as unreferenced read-only data (#799).
+
 ## [0.5.0] - 2026-12-03
 
 ### Added
