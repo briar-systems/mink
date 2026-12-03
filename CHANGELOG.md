@@ -9,6 +9,23 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- `mink.link.coff.supplied`, the one account of the structures the PE loader reads through a data directory, the TLS directory and the load configuration. Each row names a structure bare and behind the C prefix. Collection roots every spelling (`supplied.CALLS`, which `mink.link.coff.image.CALLS` is), and the TLS directory, the load configuration and the ARM64X check read the definition an object input holds from the same rows (#795).
+- The `thread callbacks` section kind (`mink.model.section.THREAD_CALLBACKS`) and its `THREAD` role, which collection retains as it does the other tables of functions the loader runs. COFF reads a `.CRT$XL` section as the kind and writes it as `.CRT$XLU`, and the link's own `.CRT$XLA` and `.CRT$XLZ` bounds are of the kind. It joins read-only data, so callbacks and bounds lie in one output section (#795).
+
+### Removed
+
+- **Breaking:** `mink.link.coff.hybrid.LOAD_CONFIG_USED`, for `mink.link.coff.supplied.LOAD_CONFIG` (#795).
+
+### Fixed
+
+- A windows link against a CRT built with `-fdata-sections`, such as MinGW's `tlssup.obj`, links, where it failed with "the TLS directory an input defines lies in no output section (TLS directory, _tls_used)". Collection dropped `_tls_used`, which the loader reads through the TLS data directory and nothing refers to, while the link still took it as the image's directory (#795).
+- A TLS callback a COMDAT holds survives collection and runs, where it was dropped as unreferenced read-only data (#795).
+- A COFF section whose name has no `$` group lies ahead of one with an empty group, as the PE format sorts contributions by their whole names. A program whose object came ahead of the CRT's laid its `.tls$` data ahead of the CRT's `_tls_start` in `.tls`, outside the template the TLS directory names, so each thread read the CRT's bytes in place of the program's initial values (#796).
+
 ## [0.4.0] - 2026-11-29
 
 ### Changed
