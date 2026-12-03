@@ -31,6 +31,7 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 - A TLS callback a COMDAT holds survives collection and runs, where it was dropped as unreferenced read-only data (#795).
 - A COFF section whose name has no `$` group lies ahead of one with an empty group, as the PE format sorts contributions by their whole names. A program whose object came ahead of the CRT's laid its `.tls$` data ahead of the CRT's `_tls_start` in `.tls`, outside the template the TLS directory names, so each thread read the CRT's bytes in place of the program's initial values (#796).
 - A C initializer, pre-terminator, terminator or thread-local initializer a COMDAT holds survives collection and runs, where it was dropped as unreferenced read-only data (#799).
+- A C++ initializer that states a priority runs between the C runtime's bounds in priority order in a PE image, where it lay ahead of `.CRT$XCA` and never ran. COFF reads and writes a priority in the `.CRT$XC` group names clang gives an MSVC target (`.CRT$XCA00150`, `.CRT$XCC`, `.CRT$XCL`, `.CRT$XCT00500` and the like), a layout's rules say how its format orders such tables (`mink.format.layout.Priorities`), and COFF normalizes a given object whose initializers state a priority and no name. A name that disagrees with its section's priority, or a priority past 99999, is refused (#805).
 
 ## [0.4.0] - 2026-11-29
 
