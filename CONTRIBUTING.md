@@ -6,18 +6,18 @@ constructive, and professional.
 
 ## Building
 
-mink is built with the released Mach compiler at the version `MACH_VERSION`
-names in `.github/workflows/ci.yml`, as CI does. mach's install script puts the
+mink is built with the newest released Mach compiler that the `mach` range in
+`mach.toml` allows, as CI does. mach's install script puts the
 compiler in `MACH_INSTALL_DIR`, and `install.ps1` beside it does the same on
 Windows. Keep it out of the tree.
 
 ```bash
 git clone https://github.com/briar-systems/mink.git
 cd mink
-version=$(sed -n 's/^  MACH_VERSION: //p' .github/workflows/ci.yml)
+export MACH_VERSION="$(awk -F'"' '/^\[/{p=($0=="[project]")} p&&/^mach[ \t]*=/{print $2; exit}' mach.toml)"
 
 export MACH_INSTALL_DIR="$PWD/../mach-bin"
-curl -fsSL "https://raw.githubusercontent.com/briar-systems/mach/v$version/dist/install.sh" | sh
+curl -fsSL "https://raw.githubusercontent.com/briar-systems/mach/main/dist/install.sh" | sh
 
 ../mach-bin/mach dep pull .
 ../mach-bin/mach build .
