@@ -47,10 +47,9 @@ goal. CI builds every artifact for linux-x86_64.
 
 ## Branching
 
-- `main` holds tagged releases only. It takes integration merges from `dev`.
-- `dev` is the integration branch and the target of every pull request.
-- `feat/<issue>` and `fix/<issue>` branch off `dev` and return to it.
-- `hotfix/<issue>` branches off `main` and merges into both `main` and `dev`.
+- `main` is the only long-lived branch and the target of every pull request.
+- `feat/<issue>` and `fix/<issue>` branch off `main` and return to it.
+- Releases are `v*` tags on `main`.
 
 
 ## Commits
@@ -72,16 +71,15 @@ no scope, and a release commit is `chore(release): <version>`.
 
 ## Pull requests
 
-- Open as a draft targeting `dev`, and mark it ready when it is done.
+- Open as a draft targeting `main`, and mark it ready when it is done.
 - Link the issue with `Closes #N`.
 - Leave `CHANGELOG.md` alone. The changelog is written from the merged
-  commits when `dev` is released to `main`.
+  commits when a release is cut.
 - Say briefly what changed and which checks you ran. Every pull request runs
   CI on linux. To test a windows or darwin change before it merges, dispatch
   CI on the branch with `-f runners='["macos-15"]'` or another runner.
-- Merge with a merge commit. Never rebase or fast-forward.
-- When the target is not the default branch, close the linked issue by hand
-  after the merge.
+- Squash merge, so the pull request title is the conventional commit and its
+  body the explanation.
 
 
 ## Issues
@@ -102,8 +100,9 @@ open issue is backlog. Themes are epic issues with native sub-issues.
 ## Versioning
 
 mink follows [semantic versioning](https://semver.org/). A release bump updates
-`[project].version` in `mach.toml`, and tags are created on `main` after the
-integration merge from `dev`.
+`[project].version` in `mach.toml` in a `chore(release): X.Y.Z` pull request,
+and the tag `vX.Y.Z` is created on its merge commit on `main`. CD refuses a tag
+that is not on `main`.
 
 
 ## License
