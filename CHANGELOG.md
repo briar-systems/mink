@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-09
+
+### Added
+
+- `mink.catalog.output.spelling(i)` and `linkage(i)` list the output kinds `--kind` spells (each a `Spelling{name, spelled}`) and the linkages `--linkage` names, so a caller enumerates them instead of reading a refusal's accepts list. Refusals list through the same functions (#810).
+- A host lists the optional facts it offers (`Host.optional`, `os.offered`) and a target declares the ones its device enables by name (`Narrowing.facts`). Resolving refuses an unknown or duplicate name, listing what the host offers, and `target.states` answers whether a target holds a fact, the host's own or a declared one. Every vulkan host offers `scalarBlockLayout` (`os.SCALAR_BLOCK_LAYOUT`) and `maintenance8` and guarantees neither, since Vulkan leaves both optional (#812).
+
 ## [0.5.0] - 2026-12-03
 
 ### Added
