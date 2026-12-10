@@ -14,6 +14,8 @@
 # does an import of a symbol no live relocation names (`collect.imported`). an
 # import that states no symbol, as a wasm memory, is named by no relocation and
 # stays.
+# a space the format shares takes one index per class of its entries
+# (`share`), the first entry of each class numbered and the rest reaching it.
 # what a named symbol reaches is its name's winning definition, wherever the
 # symbol is defined. where an image holds one definition of each name, a
 # definition all of whose names lost takes no index and reaches the
@@ -44,17 +46,12 @@ use A: std.allocator;
 
 use mink.base.fail;
 use mink.base.fail.Fail;
-use mink.base.intern;
-use mink.base.intern.Interner;
 use mink.base.intern.Name;
 use mink.base.store.Bytes;
 use mink.base.table;
 use mink.base.table.Id;
 use mink.base.table.Table;
 use mink.base.vectors;
-use mink.bytes.reader.LITTLE;
-use mink.bytes.sink;
-use mink.bytes.sink.Sink;
 use mink.catalog.arch;
 use mink.catalog.arch.Arch;
 use mink.link.collect;
@@ -69,6 +66,9 @@ use mink.link.resolve.Binding;
 use mink.link.resolve.Resolved;
 use link_rows: mink.link.rows;
 use mink.link.rows.Rows;
+use mink.link.share;
+use mink.link.share.Shared;
+use mink.link.share.Sharing;
 use mink.model.object;
 use mink.model.object.Entry;
 use mink.model.object.Object;
@@ -133,18 +133,6 @@ pub rec Assigned {
     bytes:   Vector[u8];
 }
 
-# how a format shares the entries of one space that say the same thing, each
-# run of them taking one run of indices
-# ---
-# space: the space
-# group: writes to the sink what identifies the run the entry of the object
-#        heads, reading the indices of the entries before it from what is
-#        assigned so far, and answers how many entries the run holds
-pub rec Sharing {
-    space: *Space;
-    group: fun(*Object, Id[Input], usize, *Assigned, *Sink) res[usize, Fail];
-}
-
 # inputs:         the input set
 # resolved:       where every name is defined, which satisfies an import
 # live:           the sections that survived, whose entries alone take an
@@ -160,7 +148,7 @@ pub rec Sharing {
 # one_definition: the image holds one definition of each name, so a
 #                 definition that lost every name it has takes no index
 # sharing:        how the format shares a space's entries, none where it
-#                 shares no space's
+#                 shares no space's, each class of them taking one index
 pub rec In {
     inputs:         *Inputs;
     resolved:       *Resolved;
@@ -224,6 +212,9 @@ tag Contest: u8 {
 # alive:    whether each section of each input survived
 # contests: how the names of each entry of each input fared, as entries is
 #           indexed
+# shared:   the classes of the shared space's entries
+# heads:    per class, the entry numbered for it, as entries holds it, zero
+#           while none is
 rec Context {
     in:       *In;
     out:      *Assigned;
@@ -233,7 +224,7 @@ rec Context {
     contests: Vector[Contest];
     placed:   Vector[Placed];
     items:    Vector[Item];
-    keys:     Interner;
+    shared:   Shared;
     heads:    Vector[u32];
 }
 
@@ -251,7 +242,7 @@ pub fun run(in: *In, out: *Assigned) err[Fail] {
         contests: vector.init[Contest](a),
         placed:   vector.init[Placed](a),
         items:    vector.init[Item](a),
-        keys:     intern.init(a),
+        shared:   share.init(a),
         heads:    vector.init[u32](a),
     };
     var err_first: err[Fail] = work(?c);
@@ -262,7 +253,7 @@ pub fun run(in: *In, out: *Assigned) err[Fail] {
     err_first = fail.kept(err_first, vectors.dnit[Contest](?c.contests));
     err_first = fail.kept(err_first, vectors.dnit[Placed](?c.placed));
     err_first = fail.kept(err_first, vectors.dnit[Item](?c.items));
-    err_first = fail.kept(err_first, intern.dnit(?c.keys));
+    err_first = fail.kept(err_first, share.dnit(?c.shared));
     ret fail.kept(err_first, vectors.dnit[u32](?c.heads));
 }
 
@@ -386,6 +377,8 @@ fun by_reloc(a: *Item, b: *Item) i64 {
 fun work(c: *Context) err[Fail] {
     val err_made: err[Fail] = tables(c);
     if (sel err_made.err) { ret err_made; }
+    val err_classed: err[Fail] = share.run(c.in.inputs, c.in.resolved, c.in.sharing, ?c.shared);
+    if (sel err_classed.err) { ret err_classed; }
     var at: usize = 0;
     for (at < input.count(c.in.inputs)) {
         val err_contested: err[Fail] = contested(c, table.nth[Input](at));
@@ -628,9 +621,8 @@ fun numbered(c: *Context, id: Id[Input], imports: bool) err[Fail] {
         if (sel opt_share.some) {
             if (en.space == opt_share.some.space) {
                 if (imports) { cnt; }
-                val res_shared: res[usize, Fail] = shared(c, id, o, k - 1, opt_share.some);
-                if (sel res_shared.err) { ret err[Fail].err{fail.in_file(fail.in_indexed(res_shared.err, "entry", (k - 1)::u64), input.at(c.in.inputs, id).name)}; }
-                k = k - 1 + res_shared.ok;
+                val err_shared: err[Fail] = shared(c, id, k - 1, en.space);
+                if (sel err_shared.err) { ret err[Fail].err{fail.in_file(fail.in_indexed(err_shared.err, "entry", (k - 1)::u64), input.at(c.in.inputs, id).name)}; }
                 cnt;
             }
         }
@@ -663,38 +655,24 @@ fun numbered(c: *Context, id: Id[Input], imports: bool) err[Fail] {
     ret err[Fail].ok{};
 }
 
-# number the run of entries the entry `k` of `o` heads, or give it the indices
-# of the run that says the same thing, how many entries it holds
-fun shared(c: *Context, id: Id[Input], o: *Object, k: usize, s: *Sharing) res[usize, Fail] {
-    var key:             Sink             = sink.init(c.in.inputs.a, LITTLE);
-    val res_group:       res[usize, Fail] = s.group(o, id, k, c.out, ?key);
-    var err_settled_run: err[Fail]        = err[Fail].ok{};
-    if (sel res_group.ok) { err_settled_run = settled_run(c, id, k, res_group.ok, s.space, ?key); }
-    err_settled_run = fail.kept(err_settled_run, sink.dnit(?key));
-    if (sel res_group.err)       { ret res_group; }
-    if (sel err_settled_run.err) { ret res[usize, Fail].err{err_settled_run.err}; }
-    ret res_group;
-}
-
-fun settled_run(c: *Context, id: Id[Input], k: usize, n: usize, sp: *Space, key: *Sink) err[Fail] {
-    val res_intern: res[Id[Name], Fail] = intern.intern(?c.keys, sink.data(key), sink.len(key));
-    if (sel res_intern.err) { ret err[Fail].err{res_intern.err}; }
+# number the entry `k` of the input `id` of the shared space `sp`, or give it
+# the index of the entry numbered for its class
+fun shared(c: *Context, id: Id[Input], k: usize, sp: *Space) err[Fail] {
+    val opt_class: opt[u32] = share.class_of(?c.shared, id, table.nth[Entry](k));
+    if (sel opt_class.none) { ret err[Fail].err{fail.internal("an entry of the shared space has no class")}; }
     val have: usize = vector.length[u32](?c.heads);
-    if (res_intern.ok.index::usize >= have) {
-        val err_grow: err[Fail] = vectors.grow[u32](?c.heads, res_intern.ok.index::usize + 1 - have);
-        if (sel err_grow.err) { ret err[Fail].err{err_grow.err}; }
+    if (opt_class.some::usize >= have) {
+        val err_grow: err[Fail] = vectors.grow[u32](?c.heads, opt_class.some::usize + 1 - have);
+        if (sel err_grow.err) { ret err_grow; }
     }
-    val head: *u32  = ?c.heads.data[res_intern.ok.index];
-    var j:    usize = 0;
-    for (j < n) {
-        if (@head != 0) { @slot(c, id, k + j) = @head + j::u32; }
-        or {
-            val err_number: err[Fail] = number(c, id, k + j, sp, false);
-            if (sel err_number.err) { ret err_number; }
-        }
-        j = j + 1;
+    val head: *u32 = ?c.heads.data[opt_class.some];
+    if (@head != 0) {
+        @slot(c, id, k) = @head;
+        ret err[Fail].ok{};
     }
-    if (@head == 0 && n != 0) { @head = @slot(c, id, k); }
+    val err_number: err[Fail] = number(c, id, k, sp, false);
+    if (sel err_number.err) { ret err_number; }
+    @head = @slot(c, id, k);
     ret err[Fail].ok{};
 }
 
