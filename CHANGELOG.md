@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-10
+
+### Added
+
+- A link delay-loads the DLLs an import library input names, as well as a DLL named by `--delay-load`. Each request states when the image loads what it names (`input.Load`, `eager` or `delayed`), and `--[no-]delay-inputs` switches it for the inputs after it, like `--as-needed`. A library input gives its own loader name, and an archive gives the DLL of each short import member and the DLL its import descriptor names. A delayed input that describes no library, or one on a format with no delay loading, is refused (#830).
+
 ## [0.8.1] - 2026-12-10
 
 ### Fixed
