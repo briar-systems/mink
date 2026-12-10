@@ -55,6 +55,7 @@ use std.encoding.binary;
 use std.memory;
 
 use mink.base.checked;
+use mink.base.diag;
 use mink.base.fail;
 use mink.base.fail.Fail;
 use mink.base.fail.Location;
@@ -65,6 +66,7 @@ use mink.base.table.Table;
 use mink.base.vectors;
 use mink.bytes.reader;
 use mink.bytes.reader.Reader;
+use mink.bytes.sink.Sink;
 use mink.catalog.arch;
 use mink.catalog.arch.Arch;
 use mink.catalog.kind;
@@ -166,6 +168,7 @@ pub rec In {
     live:      *Live;
     sites:     *Sites;
     crew:      *Crew;
+    notes:     *Sink;
 }
 
 # a debug relocation whose target lies in dropped code or has no address in
@@ -219,6 +222,7 @@ rec Item {
 #         record after it completes
 # alone:  it writes its field by itself, neither half of a difference nor
 #         paired with a partner
+# reloc:  the index of the relocation it is of in its input
 rec Prep {
     row:    *Row;
     x:      compute.Inputs;
@@ -228,6 +232,7 @@ rec Prep {
     dead:   bool;
     first:  bool;
     alone:  bool;
+    reloc:  u32;
 }
 
 # what patching reads and the scratch it works in, one per lane while the
@@ -241,6 +246,8 @@ rec Context {
     preps: Vector[Prep];
     marks: Vector[Mark];
     slots: Vector[engine.Slot];
+    at:    u32;
+    fault: opt[u32];
 }
 
 # copy the surviving bytes to their places and apply every relocation of the
@@ -1073,11 +1080,14 @@ fun copy_run(c: *Context, b: Bytes, from: u64, stop: u64, dest: u64, at: Locatio
 # first: where its dead relocations start in the lane's list
 # count: how many it left there
 # err:   its failure, written only when patching it failed
+# fault: the relocation whose value failed, written with `err`, none for a
+#        failure of no one relocation's value
 rec Patched {
     lane:  u32;
     first: usize;
     count: usize;
     err:   err[Fail];
+    fault: opt[u32];
 }
 
 # the inputs being patched: a context for each lane, the first the phase's
@@ -1129,7 +1139,11 @@ fun patch_inputs(c: *Context) err[Fail] {
     }
     var err_out:    err[Fail]  = err[Fail].ok{};
     val opt_failed: opt[usize] = crew.each(c.in.crew, n, (?p)::ptr, patch_one);
-    if (sel opt_failed.some) { err_out = p.done[opt_failed.some].err; }
+    if (sel opt_failed.some) {
+        val d: *Patched = ?p.done[opt_failed.some];
+        err_out = d.err;
+        if (sel d.fault.some) { err_out = fail.kept(err_out, target_noted(c, table.nth[Input](opt_failed.some), d.fault.some)); }
+    }
     or (lanes > 1) {
         var i: usize = 0;
         for (i < n && sel err_out.ok) {
@@ -1177,9 +1191,10 @@ fun lanes_dnit(p: *Patching, lanes: usize, n: usize) err[Fail] {
 
 # patch the input `index` on the lane `lane`, noting how it ended
 fun patch_one(context: ptr, lane: u32, index: usize) bool {
-    val p:           *Patching = context::*Patching;
-    val c:           *Context  = ?p.lanes[lane::usize];
-    val first:       usize     = vector.length[Dead](c.dead);
+    val p:     *Patching = context::*Patching;
+    val c:     *Context  = ?p.lanes[lane::usize];
+    val first: usize     = vector.length[Dead](c.dead);
+    c.fault = opt[u32].none{};
     val err_patched: err[Fail] = patch_input(c, table.nth[Input](index));
     val d:           *Patched  = ?p.done[index];
     d.lane  = lane;
@@ -1187,7 +1202,8 @@ fun patch_one(context: ptr, lane: u32, index: usize) bool {
     d.count = vector.length[Dead](c.dead) - first;
     # only the failure the phase reports is read, so only a failure is kept
     if (sel err_patched.ok) { ret true; }
-    d.err = err_patched;
+    d.err   = err_patched;
+    d.fault = c.fault;
     ret false;
 }
 
@@ -1231,7 +1247,8 @@ fun patch_section(c: *Context, id: Id[Input], o: *Object, sec: u32, first: usize
     vector.clear[Mark](?c.marks);
     var k: usize = first;
     for (k < last) {
-        val ri:          u32       = c.items.data[k].reloc;
+        val ri: u32 = c.items.data[k].reloc;
+        c.at = ri;
         val err_prepare: err[Fail] = prepare(c, id, o, ref, g, ri);
         if (sel err_prepare.err) { ret err[Fail].err{placed(err_prepare.err, c, id, sec, table.at[Reloc](?o.relocs, table.nth[Reloc](ri::usize)).offset)}; }
         k = k + 1;
@@ -1241,10 +1258,24 @@ fun patch_section(c: *Context, id: Id[Input], o: *Object, sec: u32, first: usize
     var i: usize = 0;
     for (i < vector.length[Prep](?c.preps)) {
         val err_apply_one: err[Fail] = apply_one(c, id, o, ref.section, i);
-        if (sel err_apply_one.err) { ret err[Fail].err{placed(err_apply_one.err, c, id, sec, c.preps.data[i].offset)}; }
+        if (sel err_apply_one.err) {
+            c.fault = opt[u32].some{c.preps.data[i].reloc};
+            ret err[Fail].err{placed(err_apply_one.err, c, id, sec, c.preps.data[i].offset)};
+        }
         i = i + 1;
     }
     ret err[Fail].ok{};
+}
+
+# note what the relocation `ri` of the input `id` refers to, whose value its
+# field refused: the symbol by its name, or the section it names
+fun target_noted(c: *Context, id: Id[Input], ri: u32) err[Fail] {
+    val o:  *Object  = input.object_of(c.in.inputs, id);
+    val r:  *Reloc   = table.at[Reloc](?o.relocs, table.nth[Reloc](ri::usize));
+    val at: Location = Location{file: input.at(c.in.inputs, id).name, record: "relocation", index: ri::u64, indexed: true};
+    if (!sel r.target.symbol) { ret err[Fail].ok{}; }
+    val s: *Symbol = object.symbol_at(o, r.target.symbol);
+    ret diag.note_named(at, object.name_of(o, s.name), "the relocation refers to {}", c.in.notes);
 }
 
 # the failure `f` in the section `sec` of the input `id`, at the field's offset
@@ -1358,7 +1389,7 @@ fun detoured(c: *Context, id: Id[Input], ri: u32, x: *compute.Inputs) err[Fail] 
 # queue the record of row `rw` with the inputs `x` at the position `p`, not
 # computed when `dead`
 fun queued(c: *Context, rw: *Row, x: compute.Inputs, p: layout.Position, room: u64, offset: u64, dead: bool, first: bool, alone: bool) err[Fail] {
-    val err_preps_pushed: err[Fail] = vectors.push[Prep](?c.preps, Prep{row: rw, x: x, at: p.file, room: room, offset: offset, dead: dead, first: first, alone: alone});
+    val err_preps_pushed: err[Fail] = vectors.push[Prep](?c.preps, Prep{row: rw, x: x, at: p.file, room: room, offset: offset, dead: dead, first: first, alone: alone, reloc: c.at});
     if (sel err_preps_pushed.err) { ret err[Fail].err{err_preps_pushed.err}; }
     val err_marks_pushed: err[Fail] = vectors.push[Mark](?c.marks, Mark{row: rw, place: p.address, label: x.s + (x.a:~u64)});
     if (sel err_marks_pushed.err) { ret err[Fail].err{err_marks_pushed.err}; }
