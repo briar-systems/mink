@@ -52,8 +52,12 @@ use std.types.view.view_eq_str;
 use std.encoding.binary;
 
 use A: std.allocator;
+use std.collections.map;
+use std.collections.map.Map;
+use std.collections.sort;
 use std.collections.vector;
 use std.collections.vector.Vector;
+use std.crypto.hash.fnv1a;
 use std.memory;
 
 use mink.base.fail;
@@ -180,6 +184,8 @@ rec Key {
 # input:   the input of its first section
 # section: its first section
 # symbol:  its section symbol's index plus one, zero while it has none
+# next:    the next output section whose key digests alike, its index plus
+#          one, zero for none
 rec Made {
     key:     Key;
     align:   u64;
@@ -188,6 +194,7 @@ rec Made {
     input:   Id[Input];
     section: Id[Section];
     symbol:  u32;
+    next:    u32;
 }
 
 # what an input symbol is in the output
@@ -229,8 +236,10 @@ rec Context {
     starts:    Vector[u32];
     landings:  Vector[Landing];
     cuts:      Vector[collect.Range];
+    dropped:   Vector[collect.Range];
     kept:      Vector[bool];
     made:      Vector[Made];
+    digests:   Map[u64, u32];
     said:      Vector[Said];
     scratch:   Vector[Said];
     firsts:    Vector[u32];
@@ -256,8 +265,10 @@ fun write(a: *A.Allocator, img: *Image) res[Sink, Fail] {
         starts:    vector.init[u32](a),
         landings:  vector.init[Landing](a),
         cuts:      vector.init[collect.Range](a),
+        dropped:   vector.init[collect.Range](a),
         kept:      vector.init[bool](a),
         made:      vector.init[Made](a),
+        digests:   map.init[u64, u32](a),
         said:      vector.init[Said](a),
         scratch:   vector.init[Said](a),
         firsts:    vector.init[u32](a),
@@ -309,6 +320,9 @@ fun context_dnit(c: *Context) err[Fail] {
     first = fail.kept(first, vectors.dnit[u32](?c.starts));
     first = fail.kept(first, vectors.dnit[Landing](?c.landings));
     first = fail.kept(first, vectors.dnit[collect.Range](?c.cuts));
+    first = fail.kept(first, vectors.dnit[collect.Range](?c.dropped));
+    val err_digests: err[A.Error] = map.dnit[u64, u32](?c.digests);
+    if (sel err_digests.err) { first = fail.kept(first, err[Fail].err{fail.refused(err_digests.err)}); }
     first = fail.kept(first, vectors.dnit[bool](?c.kept));
     first = fail.kept(first, vectors.dnit[Made](?c.made));
     first = fail.kept(first, vectors.dnit[Said](?c.said));
@@ -564,11 +578,16 @@ fun align_up(v: u64, align: u64) u64 {
 
 # every included section joins its output section, which `landings` records
 fun landed(c: *Context) err[Fail] {
-    var i: usize = 0;
+    val dropped:     *Vector[collect.Range] = ?c.img.live.dropped;
+    val err_dropped: err[Fail]              = vectors.extend[collect.Range](?c.dropped, dropped.data, vector.length[collect.Range](dropped));
+    if (sel err_dropped.err) { ret err_dropped; }
+    sort.sort_by[collect.Range](c.dropped.data, vector.length[collect.Range](?c.dropped), range_order);
+    var cursor: usize = 0;
+    var i:      usize = 0;
     for (i < input.count(c.img.inputs)) {
         val o: *Object = object_at(c, i);
         if (o != nil) {
-            val err_input: err[Fail] = landed_input(c, i, o);
+            val err_input: err[Fail] = landed_input(c, i, o, ?cursor);
             if (sel err_input.err) { ret err[Fail].err{fail.in_file(err_input.err, input.at(c.img.inputs, table.nth[Input](i)).name)}; }
         }
         i = i + 1;
@@ -576,7 +595,63 @@ fun landed(c: *Context) err[Fail] {
     ret err[Fail].ok{};
 }
 
-fun landed_input(c: *Context, i: usize, o: *Object) err[Fail] {
+fun range_order(a: *collect.Range, b: *collect.Range) i64 {
+    if (a.at.input.index != b.at.input.index) {
+        if (a.at.input.index < b.at.input.index) { ret -1; }
+        ret 1;
+    }
+    if (a.at.section.index != b.at.section.index) {
+        if (a.at.section.index < b.at.section.index) { ret -1; }
+        ret 1;
+    }
+    if (a.start < b.start) { ret -1; }
+    if (a.start > b.start) { ret 1; }
+    ret 0;
+}
+
+# whether the range `r` lies in a section of an earlier input than `i`, or an
+# earlier section of it than `at`
+fun before(r: *collect.Range, i: usize, at: Id[Section]) bool {
+    if (r.at.input.index::usize != i) { ret r.at.input.index::usize < i; }
+    ret r.at.section.index < at.index;
+}
+
+# the output section whose key is `key` and whose local facts are the scratch
+# ones, its index, the count of output sections for none
+fun matched(c: *Context, key: *Key, digest: u64) usize {
+    val opt_head: opt[*u32] = map.get[u64, u32](?c.digests, ?digest);
+    if (sel opt_head.none) { ret vector.length[Made](?c.made); }
+    var m: u32 = @opt_head.some;
+    for (m != 0) {
+        val made: *Made = ?c.made.data[(m - 1)::usize];
+        if (same_said(c, made.key.first, made.key.count) && same_rest(?made.key, key)) { ret (m - 1)::usize; }
+        m = made.next;
+    }
+    ret vector.length[Made](?c.made);
+}
+
+# a digest of `key` and the scratch local facts, alike for keys same_rest and
+# same_said take as one
+fun digest_of(c: *Context, key: *Key) u64 {
+    var h: u64 = fnv1a.FNV_INIT;
+    if (sel key.name.some) { h = fnv1a.step_u32(h, key.name.some.index + 1); }
+    h = fnv1a.step_bytes(h, (?key.kind)::*u8, 8);
+    h = fnv1a.step_bytes(h, (?key.flags)::*u8, 8);
+    h = fnv1a.step_bytes(h, (?key.entsize)::*u8, 8);
+    h = fnv1a.step_bytes(h, (?key.disposition)::*u8, 8);
+    if (sel key.priority.some) { h = fnv1a.step_u32(h, key.priority.some); }
+    var k: usize = 0;
+    for (k < vector.length[Said](?c.scratch)) {
+        val x: *Said = ?c.scratch.data[k];
+        h = fnv1a.step_u32(h, x.key);
+        h = fnv1a.step_bytes(h, (?x.rest)::*u8, 8);
+        h = fnv1a.step_bytes(h, x.data.data, x.data.len);
+        k = k + 1;
+    }
+    ret h;
+}
+
+fun landed_input(c: *Context, i: usize, o: *Object, cursor: *usize) err[Fail] {
     var k: usize = 0;
     for (k < table.count[Section](?o.sections)) {
         val at: Id[Section] = table.nth[Section](k);
@@ -598,31 +673,32 @@ fun landed_input(c: *Context, i: usize, o: *Object) err[Fail] {
             count:       vector.length[Said](?c.scratch),
             alone:       sel s.group.some || sel s.owner.some || kept_alone(c, o, s),
         };
-        var found: usize = vector.length[Made](?c.made);
+        var found:  usize = vector.length[Made](?c.made);
+        var digest: u64   = 0;
         if (!key.alone) {
-            var m: usize = 0;
-            for (m < vector.length[Made](?c.made)) {
-                val made: *Made = ?c.made.data[m];
-                if (!made.key.alone && same_said(c, made.key.first, made.key.count) && same_rest(?made.key, ?key)) {
-                    found = m;
-                    brk;
-                }
-                m = m + 1;
-            }
+            digest = digest_of(c, ?key);
+            found  = matched(c, ?key, digest);
         }
         if (found == vector.length[Made](?c.made)) {
             val err_said_kept: err[Fail] = vectors.extend[Said](?c.said, c.scratch.data, vector.length[Said](?c.scratch));
             if (sel err_said_kept.err) { ret err_said_kept; }
-            val err_made: err[Fail] = vectors.push[Made](?c.made, Made{key: key, align: 1, size: 0, bytes: vector.init[u8](c.a), input: table.nth[Input](i), section: at, symbol: 0});
+            var next: u32 = 0;
+            if (!key.alone) {
+                val opt_head: opt[*u32] = map.get[u64, u32](?c.digests, ?digest);
+                if (sel opt_head.some) { next = @opt_head.some; }
+                val res_put: res[bool, A.Error] = map.insert[u64, u32](?c.digests, digest, found::u32 + 1);
+                if (sel res_put.err) { ret err[Fail].err{fail.refused(res_put.err)}; }
+            }
+            val err_made: err[Fail] = vectors.push[Made](?c.made, Made{key: key, align: 1, size: 0, bytes: vector.init[u8](c.a), input: table.nth[Input](i), section: at, symbol: 0, next: next});
             if (sel err_made.err) { ret err_made; }
         }
-        val first: u32   = vector.length[collect.Range](?c.cuts)::u32;
-        var cut:   u64   = 0;
-        var d:     usize = 0;
-        for (d < vector.length[collect.Range](?c.img.live.dropped)) {
-            val r: collect.Range = c.img.live.dropped.data[d];
-            d = d + 1;
-            if (r.at.input.index::usize != i || r.at.section.index != at.index) { cnt; }
+        for (@cursor < vector.length[collect.Range](?c.dropped) && before(?c.dropped.data[@cursor], i, at)) { @cursor = @cursor + 1; }
+        val first: u32 = vector.length[collect.Range](?c.cuts)::u32;
+        var cut:   u64 = 0;
+        for (@cursor < vector.length[collect.Range](?c.dropped)) {
+            val r: collect.Range = c.dropped.data[@cursor];
+            if (r.at.input.index::usize != i || r.at.section.index != at.index) { brk; }
+            @cursor = @cursor + 1;
             val err_cut: err[Fail] = vectors.push[collect.Range](?c.cuts, r);
             if (sel err_cut.err) { ret err_cut; }
             cut = cut + (r.end - r.start);
