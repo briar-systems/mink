@@ -1,0 +1,546 @@
+# the merged strings and constants of an object, written as MSVC writes them
+#
+# COFF has no merge section. MSVC gives each string and constant a select-any
+# COMDAT .rdata section of its own, led by an external symbol named for its
+# bytes, so a link keeps one copy of each name. `split` cuts each section of
+# merged strings or constants into its entries by its kind's entry rule and
+# gives each entry such a section: a string of 1 or 4 byte elements is
+# `??_C@_0`, of 2 byte elements `??_C@_1`, then its byte length and the
+# JamCRC of its bytes in MSVC's number spelling and its first 32 bytes, 64 for
+# 2 byte elements, mangled, and a constant of 4 or 8 bytes is `__real@`, of 16
+# `__xmm@` and of 32 `__ymm@`, then its value in lowercase hex. an entry
+# aligns to its element size, so a section aligned past that is left whole.
+# every entry is select-any, as MSVC's are, since a linker refuses copies of
+# one name whose selections differ. a name spells a constant and a string of
+# at most 32 bytes, 64 for 2 byte elements, whole. a longer string's name
+# spells its start, length and JamCRC, so two such strings of different bytes
+# share a name only where their checksums collide, which MSVC accepts too.
+# equal entries of one object share a section, and two of one name and
+# different bytes in one object are refused.
+#
+# every reference to a symbol in a cut section is pointed at the symbol of
+# the entry the byte it names lies in, as the link names the byte a section
+# symbol's addend counts to, and each symbol in it moves to its entry's
+# section. the first entry given a section of its own takes the cut section's
+# place. a section is left whole where its bytes alone do not say what it
+# holds or what it ties to: one that carries relocations, that a difference
+# subtracts a symbol of, that holds a symbol other than a local one or its
+# section symbol, that owns another or that a COFF fact names.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+use std.collections.vector;
+use std.collections.vector.Vector;
+
+use deflate.crc32;
+
+use mink.base.fail;
+use mink.base.fail.Fail;
+use mink.base.intern.Name;
+use mink.base.store;
+use mink.base.store.Bytes;
+use mink.base.store.Held;
+use mink.base.store.Span;
+use mink.base.table;
+use mink.base.table.Id;
+use mink.base.vectors;
+use mink.catalog.format;
+use coff_fact: mink.format.coff.neutral.fact;
+use mink.model.group;
+use mink.model.object;
+use mink.model.object.Contents;
+use mink.model.object.Definition;
+use mink.model.object.Fact;
+use mink.model.object.Group;
+use mink.model.object.Object;
+use mink.model.object.Place;
+use mink.model.object.Reloc;
+use mink.model.object.Section;
+use mink.model.object.Symbol;
+use mink.model.section;
+use mink.model.symbol;
+use mink.reloc.engine;
+use mink.reloc.row;
+use mink.reloc.row.Lookup;
+
+# the most bytes of a string a name spells: of 2 byte elements, and of any
+# other
+val WIDE_SPELLED:   u64 = 64;
+val NARROW_SPELLED: u64 = 32;
+
+# the longest name: the prefix, three numbers and every spelled byte at four
+# characters
+val NAME_MAX: usize = 320;
+
+# an entry of a cut section
+# ---
+# start:   where it starts in the cut section
+# size:    its size
+# section: the section that holds it
+# key:     the symbol that names it, at that section's start
+rec Cut {
+    start:   u64;
+    size:    u64;
+    section: Id[Section];
+    key:     Id[Symbol];
+}
+
+# the work of a split
+# ---
+# o:     the object
+# set:   the relocation rows the object is written by
+# nsec:  how many sections the object had before the split
+# nsym:  how many symbols it had
+# whole: per section, whether it is left whole
+# first: per section, its first cut
+# count: per section, how many cuts it has, zero for a section not cut
+# cuts:  the cuts, each section's in order
+# named: per name, its cut plus one, zero for a name no entry takes
+rec Split {
+    o:     *Object;
+    set:   *Lookup;
+    nsec:  usize;
+    nsym:  usize;
+    whole: Vector[bool];
+    first: Vector[u32];
+    count: Vector[u32];
+    cuts:  Vector[Cut];
+    named: Vector[u32];
+}
+
+# a name being spelled
+rec Spelling {
+    bytes: [NAME_MAX]u8;
+    len:   usize;
+}
+
+# whether `o` holds a section of merged strings or constants, which `split`
+# may cut
+pub fun holds(o: *Object) bool {
+    var i: usize = 0;
+    for (i < table.count[Section](?o.sections)) {
+        val sec: *Section = object.section_at(o, table.nth[Section](i));
+        i = i + 1;
+        if (literal(sec.kind)) { ret true; }
+    }
+    ret false;
+}
+
+fun literal(k: *section.Kind) bool {
+    ret k == ?section.MERGED_STRINGS || k == ?section.MERGED_CONSTANTS;
+}
+
+# cut each section of merged strings or constants of `o` into a select-any
+# COMDAT section per entry, its relocations written by `set`
+pub fun split(o: *Object, set: *Lookup) err[Fail] {
+    var s: Split = Split{
+        o:     o,
+        set:   set,
+        nsec:  table.count[Section](?o.sections),
+        nsym:  table.count[Symbol](?o.symbols),
+        whole: vector.init[bool](o.a),
+        first: vector.init[u32](o.a),
+        count: vector.init[u32](o.a),
+        cuts:  vector.init[Cut](o.a),
+        named: vector.init[u32](o.a),
+    };
+    var err_split: err[Fail] = cut_all(?s);
+    err_split = fail.kept(err_split, vectors.dnit[bool](?s.whole));
+    err_split = fail.kept(err_split, vectors.dnit[u32](?s.first));
+    err_split = fail.kept(err_split, vectors.dnit[u32](?s.count));
+    err_split = fail.kept(err_split, vectors.dnit[Cut](?s.cuts));
+    ret fail.kept(err_split, vectors.dnit[u32](?s.named));
+}
+
+fun cut_all(s: *Split) err[Fail] {
+    val err_whole: err[Fail] = vectors.grow[bool](?s.whole, s.nsec);
+    if (sel err_whole.err) { ret err_whole; }
+    val err_first: err[Fail] = vectors.grow[u32](?s.first, s.nsec);
+    if (sel err_first.err) { ret err_first; }
+    val err_count: err[Fail] = vectors.grow[u32](?s.count, s.nsec);
+    if (sel err_count.err) { ret err_count; }
+    val err_marked: err[Fail] = wholes_marked(s);
+    if (sel err_marked.err) { ret err_marked; }
+    var i: usize = 0;
+    for (i < s.nsec) {
+        val err_cut: err[Fail] = section_cut(s, i);
+        if (sel err_cut.err) { ret err[Fail].err{fail.in_indexed(err_cut.err, "section", i::u64)}; }
+        i = i + 1;
+    }
+    if (vector.length[Cut](?s.cuts) == 0) { ret err[Fail].ok{}; }
+    val err_relocs: err[Fail] = relocs_pointed(s);
+    if (sel err_relocs.err) { ret err_relocs; }
+    ret symbols_moved(s);
+}
+
+# mark each section left whole: one a relocation patches or a difference
+# subtracts a symbol of, one holding a symbol other than a local one or its
+# section symbol, one that owns another and one a COFF fact names
+fun wholes_marked(s: *Split) err[Fail] {
+    val o: *Object = s.o;
+    var k: usize   = 0;
+    for (k < table.count[Reloc](?o.relocs)) {
+        val r: *Reloc = table.at[Reloc](?o.relocs, table.nth[Reloc](k));
+        k = k + 1;
+        mark_section(s, r.section.index::usize);
+        if (sel r.minus.some) {
+            mark_symbol(s, r.minus.some);
+            if (sel r.target.symbol) { mark_symbol(s, r.target.symbol); }
+        }
+    }
+    k = 0;
+    for (k < table.count[Symbol](?o.symbols)) {
+        val y: *Symbol = object.symbol_at(o, table.nth[Symbol](k));
+        k = k + 1;
+        if (y.kind == ?symbol.SECTIONS)                     { cnt; }
+        if (y.binding != ?symbol.LOCAL || sel y.group.some) { mark_symbol(s, table.nth[Symbol](k - 1)); }
+    }
+    k = 0;
+    for (k < s.nsec) {
+        val owner: opt[Id[Section]] = object.section_at(o, table.nth[Section](k)).owner;
+        k = k + 1;
+        if (sel owner.some) { mark_section(s, owner.some.index::usize); }
+    }
+    k = 0;
+    for (k < table.count[Fact](?o.facts)) {
+        val f: *Fact = table.at[Fact](?o.facts, table.nth[Fact](k));
+        k = k + 1;
+        if (f.format != ?format.COFF)                                                               { cnt; }
+        if (f.key == coff_fact.SECTION || f.key == coff_fact.CHECKSUM || f.key == coff_fact.NUMBER) { mark_section(s, (f.value >> 32)::usize); }
+    }
+    ret err[Fail].ok{};
+}
+
+fun mark_section(s: *Split, i: usize) {
+    if (i < s.nsec) { s.whole.data[i] = true; }
+}
+
+fun mark_symbol(s: *Split, y: Id[Symbol]) {
+    if (y.index::usize >= table.count[Symbol](?s.o.symbols)) { ret; }
+    val d: Definition = object.symbol_at(s.o, y).def;
+    if (sel d.placed) { mark_section(s, d.placed.section.index::usize); }
+}
+
+# whether the `i`th section is cut: merged strings or constants in no group,
+# owned by none, holding bytes, aligned no further than its element size and
+# not left whole
+fun cuts(s: *Split, i: usize) bool {
+    val sec: *Section = object.section_at(s.o, table.nth[Section](i));
+    if (!literal(sec.kind))                       { ret false; }
+    if (s.whole.data[i])                          { ret false; }
+    if (sel sec.group.some || sel sec.owner.some) { ret false; }
+    if (!(sel sec.contents.held))                 { ret false; }
+    ret sec.entsize != 0 && sec.align <= sec.entsize;
+}
+
+# cut the `i`th section into its entries, each given a section of its own or
+# the section of an equal entry cut before it
+fun section_cut(s: *Split, i: usize) err[Fail] {
+    if (!cuts(s, i)) { ret err[Fail].ok{}; }
+    val sec:  Section = @object.section_at(s.o, table.nth[Section](i));
+    var held: Held    = Held.borrowed{Bytes{data: nil, len: 0}};
+    if (sel sec.contents.held) { held = sec.contents.held; }
+    val len:    u64  = store.bytes(?s.o.store, ?held).len::u64;
+    var placed: bool = false;
+    var at:     u64  = 0;
+    s.first.data[i] = vector.length[Cut](?s.cuts)::u32;
+    for (at < len) {
+        val data:     Bytes          = store.bytes(?s.o.store, ?held);
+        val res_size: res[u64, Fail] = sec.kind.entries.cut(data.data, len, at, sec.entsize);
+        if (sel res_size.err) { ret err[Fail].err{fail.at_offset(res_size.err, at)}; }
+        val size:    u64            = res_size.ok;
+        val entry:   Held           = sliced(held, at, size);
+        val res_cut: res[Cut, Fail] = entry_cut(s, i, sec, entry, !placed);
+        if (sel res_cut.err)                      { ret err[Fail].err{fail.at_offset(res_cut.err, at)}; }
+        if (res_cut.ok.section.index::usize == i) { placed = true; }
+        var c: Cut = res_cut.ok;
+        c.start = at;
+        c.size  = size;
+        val err_pushed: err[Fail] = vectors.push[Cut](?s.cuts, c);
+        if (sel err_pushed.err) { ret err_pushed; }
+        at = at + size;
+    }
+    s.count.data[i] = (vector.length[Cut](?s.cuts) - s.first.data[i]::usize)::u32;
+    if (!placed) {
+        # every entry took an earlier one's section, so nothing is left here
+        val left: *Section = object.section_at(s.o, table.nth[Section](i));
+        left.kind     = ?section.RODATA;
+        left.flags    = section.RODATA.flags;
+        left.entsize  = 0;
+        left.contents = Contents.held{sliced(held, 0, 0)};
+    }
+    ret err[Fail].ok{};
+}
+
+# the `n` bytes `at` into `h`
+fun sliced(h: Held, at: u64, n: u64) Held {
+    if (sel h.borrowed) { ret Held.borrowed{Bytes{data: ?h.borrowed.data[at::usize], len: n::usize}}; }
+    if (sel h.owned)    { ret Held.owned{Span{start: h.owned.start + at::usize, len: n::usize}}; }
+    ret h;
+}
+
+# the cut of the entry `entry` of the `i`th section `sec`: the section of an
+# equal entry an earlier cut took, or one of its own, the `i`th itself when
+# `reuse`
+fun entry_cut(s: *Split, i: usize, sec: Section, entry: Held, reuse: bool) res[Cut, Fail] {
+    var spelled: Spelling = Spelling{};
+    val bytes:   Bytes    = store.bytes(?s.o.store, ?entry);
+    spell(?spelled, sec.kind, sec.entsize, bytes);
+    val res_name: res[Id[Name], Fail] = object.name(s.o, ?spelled.bytes[0], spelled.len);
+    if (sel res_name.err) { ret res[Cut, Fail].err{res_name.err}; }
+    val name: Id[Name] = res_name.ok;
+    for (vector.length[u32](?s.named) <= name.index::usize) {
+        val err_grown: err[Fail] = vectors.grow[u32](?s.named, name.index::usize + 1 - vector.length[u32](?s.named));
+        if (sel err_grown.err) { ret res[Cut, Fail].err{err_grown.err}; }
+    }
+    val taken: u32 = s.named.data[name.index::usize];
+    if (taken != 0) {
+        val earlier:    Cut      = s.cuts.data[(taken - 1)::usize];
+        val kept:       *Section = object.section_at(s.o, earlier.section);
+        var kept_bytes: Bytes    = Bytes{data: nil, len: 0};
+        if (sel kept.contents.held) { kept_bytes = store.bytes(?s.o.store, ?kept.contents.held); }
+        if (!store.same_bytes(kept_bytes, store.bytes(?s.o.store, ?entry))) {
+            ret res[Cut, Fail].err{fail.malformed("two literals of the object take one name and differ")};
+        }
+        ret res[Cut, Fail].ok{earlier};
+    }
+    val res_group: res[Id[Group], Fail] = object.add_group(s.o, Group{signature: name, rule: ?group.ANY, leader: opt[Id[Section]].none{}});
+    if (sel res_group.err) { ret res[Cut, Fail].err{res_group.err}; }
+    val made: Section = Section{
+        name:        opt[Id[Name]].none{},
+        kind:        ?section.RODATA,
+        flags:       section.RODATA.flags,
+        align:       sec.entsize,
+        entsize:     0,
+        contents:    Contents.held{entry},
+        owner:       opt[Id[Section]].none{},
+        group:       opt[Id[Group]].some{res_group.ok},
+        disposition: ?section.WHOLE,
+        priority:    opt[u32].none{},
+    };
+    var at: Id[Section] = table.nth[Section](i);
+    if (reuse) { @object.section_at(s.o, at) = made; }
+    or {
+        val res_added: res[Id[Section], Fail] = object.add_section(s.o, made);
+        if (sel res_added.err) { ret res[Cut, Fail].err{res_added.err}; }
+        at = res_added.ok;
+    }
+    val res_key: res[Id[Symbol], Fail] = object.add_symbol(s.o, Symbol{
+        name:        name,
+        binding:     ?symbol.GLOBAL,
+        visibility:  ?symbol.DEFAULT,
+        kind:        ?symbol.DATA,
+        def:         Definition.placed{Place{section: at, offset: 0}},
+        size:        object.sized(bytes.len::u64),
+        significant: s.o.significance,
+    });
+    if (sel res_key.err) { ret res[Cut, Fail].err{res_key.err}; }
+    s.named.data[name.index::usize] = (vector.length[Cut](?s.cuts) + 1)::u32;
+    ret res[Cut, Fail].ok{Cut{section: at, key: res_key.ok}};
+}
+
+# spell into `out` the name of the entry `b` of a section of kind `k` and
+# element size `entsize`
+fun spell(out: *Spelling, k: *section.Kind, entsize: u64, b: Bytes) {
+    if (k == ?section.MERGED_CONSTANTS) {
+        if (entsize == 16) { put_text(out, "__xmm@"); }
+        or (entsize == 32) { put_text(out, "__ymm@"); }
+        or                 { put_text(out, "__real@"); }
+        var i: usize = b.len;
+        for (i > 0) {
+            i = i - 1;
+            put_hex(out, b.data[i]::u8);
+        }
+        ret;
+    }
+    val wide: bool = entsize == 2;
+    var most: u64  = NARROW_SPELLED;
+    put_text(out, "??_C@_");
+    if (wide) {
+        put(out, '1');
+        most = WIDE_SPELLED;
+    }
+    or { put(out, '0'); }
+    put_number(out, b.len::u64);
+    put_number(out, crc32.update(crc32.make(), b.data, b.len)::u64);
+    var n: u64 = b.len::u64;
+    if (n > most) { n = most; }
+    var i: u64 = 0;
+    for (i < n) {
+        # a wide string spells each element high byte first
+        var at: u64 = i;
+        if (wide) { at = i ^ 1; }
+        put_byte(out, b.data[at::usize]::u8);
+        i = i + 1;
+    }
+    put(out, '@');
+}
+
+fun put(out: *Spelling, c: u8) {
+    if (out.len < NAME_MAX) {
+        out.bytes[out.len] = c;
+        out.len            = out.len + 1;
+    }
+}
+
+fun put_text(out: *Spelling, t: *u8) {
+    var i: usize = 0;
+    for (t[i] != 0) {
+        put(out, t[i]);
+        i = i + 1;
+    }
+}
+
+fun put_hex(out: *Spelling, v: u8) {
+    val digits: *u8 = "0123456789abcdef";
+    put(out, digits[(v >> 4)::usize]);
+    put(out, digits[(v & 0xf)::usize]);
+}
+
+# `v` in MSVC's number spelling: 1 to 10 as the digit one less, any other as
+# its nibbles from 'A', high first, then '@'
+fun put_number(out: *Spelling, v: u64) {
+    if (v >= 1 && v <= 10) {
+        put(out, ('0' + (v - 1)::u8));
+        ret;
+    }
+    if (v == 0) {
+        put_text(out, "A@");
+        ret;
+    }
+    var shift: u64 = 64;
+    for (shift > 0 && ((v >> (shift - 4)) & 0xf) == 0) { shift = shift - 4; }
+    for (shift > 0) {
+        shift = shift - 4;
+        put(out, ('A' + ((v >> shift) & 0xf)::u8));
+    }
+    put(out, '@');
+}
+
+# a byte of a string as MSVC spells it: an identifier character as itself,
+# 0xe1 to 0xfa and 0xc1 to 0xda as `?` and the letter seven bits name, ten
+# punctuation characters as `?` and their place, and any other as `?$` and
+# its nibbles from 'A'
+fun put_byte(out: *Spelling, c: u8) {
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$') {
+        put(out, c);
+        ret;
+    }
+    val low: u8 = c & 0x7f;
+    if ((c & 0x80) != 0 && ((low >= 'a' && low <= 'z') || (low >= 'A' && low <= 'Z'))) {
+        put(out, '?');
+        put(out, low);
+        ret;
+    }
+    val special: *u8   = ",/\\:. \n\t'-";
+    var k:       usize = 0;
+    for (k < 10) {
+        if (special[k] == c) {
+            put(out, '?');
+            put(out, ('0' + k::u8));
+            ret;
+        }
+        k = k + 1;
+    }
+    put(out, '?');
+    put(out, '$');
+    put(out, ('A' + (c >> 4)));
+    put(out, ('A' + (c & 0xf)));
+}
+
+# the cut of the `i`th section the byte `at` lies in
+fun cut_at(s: *Split, i: usize, at: u64) res[*Cut, Fail] {
+    var lo: usize = s.first.data[i]::usize;
+    var hi: usize = lo + s.count.data[i]::usize;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        val c:   *Cut  = ?s.cuts.data[mid];
+        if (at < c.start)           { hi = mid; }
+        or (at >= c.start + c.size) { lo = mid + 1; }
+        or                          { ret res[*Cut, Fail].ok{c}; }
+    }
+    ret res[*Cut, Fail].err{fail.at_offset(fail.malformed("a reference into a merged section lies outside it"), at)};
+}
+
+# the section a symbol lies in when it is cut, none for any other
+fun cut_section(s: *Split, y: *Symbol) opt[usize] {
+    if (sel y.def.placed) {
+        val i: usize = y.def.placed.section.index::usize;
+        if (i < s.nsec && s.count.data[i] != 0) { ret opt[usize].some{i}; }
+    }
+    ret opt[usize].none{};
+}
+
+# point each relocation to a symbol in a cut section at the symbol of the
+# entry the byte it names lies in: the symbol's own place, or for a section
+# symbol, the byte its addend counts to as the format holds it
+fun relocs_pointed(s: *Split) err[Fail] {
+    var k: usize = 0;
+    for (k < table.count[Reloc](?s.o.relocs)) {
+        val r:       *Reloc              = table.at[Reloc](?s.o.relocs, table.nth[Reloc](k));
+        val res_aim: res[opt[Aim], Fail] = aim_of(s, r);
+        if (sel res_aim.err) { ret err[Fail].err{fail.in_indexed(res_aim.err, "relocation", k::u64)}; }
+        k = k + 1;
+        if (sel res_aim.ok.none) { cnt; }
+        val aim: Aim = res_aim.ok.some;
+        r.target = object.Target.symbol{aim.key};
+        r.addend = aim.addend;
+    }
+    ret err[Fail].ok{};
+}
+
+# what a relocation pointed at a literal names
+rec Aim {
+    key:    Id[Symbol];
+    addend: i64;
+}
+
+# the literal `r` is pointed at, none for a relocation to no symbol of a cut
+# section
+fun aim_of(s: *Split, r: *Reloc) res[opt[Aim], Fail] {
+    if (!(sel r.target.symbol))                 { ret res[opt[Aim], Fail].ok{opt[Aim].none{}}; }
+    if (r.target.symbol.index::usize >= s.nsym) { ret res[opt[Aim], Fail].ok{opt[Aim].none{}}; }
+    val y:     *Symbol    = object.symbol_at(s.o, r.target.symbol);
+    val opt_i: opt[usize] = cut_section(s, y);
+    if (sel opt_i.none) { ret res[opt[Aim], Fail].ok{opt[Aim].none{}}; }
+    var off: u64 = 0;
+    if (sel y.def.placed) { off = y.def.placed.offset; }
+    var byte: i128 = off::i128;
+    if (y.kind == ?symbol.SECTIONS) {
+        val res_row: res[*row.Row, Fail] = row.targeting(s.set, r.kind, false);
+        if (sel res_row.err) { ret res[opt[Aim], Fail].err{res_row.err}; }
+        byte = byte + engine.held_of(res_row.ok, r.addend);
+    }
+    if (byte < 0 || byte > 0xffff_ffff_ffff_ffff) { ret res[opt[Aim], Fail].err{fail.malformed("a reference into a merged section lies outside it")}; }
+    val res_cut: res[*Cut, Fail] = cut_at(s, opt_i.some, byte::u64);
+    if (sel res_cut.err) { ret res[opt[Aim], Fail].err{res_cut.err}; }
+    val addend: i128 = r.addend::i128 + off::i128 - res_cut.ok.start::i128;
+    if (addend < -0x8000_0000_0000_0000 || addend > 0x7fff_ffff_ffff_ffff) { ret res[opt[Aim], Fail].err{fail.overflow("the addend past a literal does not fit 64 bits")}; }
+    ret res[opt[Aim], Fail].ok{opt[Aim].some{Aim{key: res_cut.ok.key, addend: addend::i64}}};
+}
+
+# move each symbol the object had, other than a section symbol, in a cut
+# section to its entry's section
+fun symbols_moved(s: *Split) err[Fail] {
+    val o: *Object = s.o;
+    var k: usize   = 0;
+    for (k < s.nsym) {
+        val y: *Symbol = object.symbol_at(o, table.nth[Symbol](k));
+        k = k + 1;
+        if (y.kind == ?symbol.SECTIONS) { cnt; }
+        val opt_i: opt[usize] = cut_section(s, y);
+        if (sel opt_i.none) { cnt; }
+        var off: u64 = 0;
+        if (sel y.def.placed) { off = y.def.placed.offset; }
+        val res_cut: res[*Cut, Fail] = cut_at(s, opt_i.some, off);
+        if (sel res_cut.err) { ret err[Fail].err{fail.in_indexed(res_cut.err, "symbol", (k - 1)::u64)}; }
+        y.def = Definition.placed{Place{section: res_cut.ok.section, offset: off - res_cut.ok.start}};
+    }
+    ret err[Fail].ok{};
+}
