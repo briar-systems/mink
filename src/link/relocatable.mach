@@ -60,11 +60,15 @@ use mink.base.store.Bytes;
 use mink.base.table;
 use mink.base.table.Id;
 use mink.base.vectors;
+use mink.bytes.reader;
+use mink.bytes.reader.Reader;
 use mink.bytes.sink;
 use mink.bytes.sink.Sink;
 use mink.catalog.kind;
 use mink.catalog.merge;
 use mink.catalog.output;
+use mink.catalog.trait.Paired;
+use mink.catalog.trait.Setting;
 use mink.catalog.trait.Trait;
 use mink.format.contract;
 use mink.format.contract.Model;
@@ -82,6 +86,7 @@ use mink.link.input.Input;
 use mink.link.resolve;
 use mink.link.resolve.Storage;
 use mink.link.tombstone;
+use mink.lower.unwind.parse;
 use mink.model.directive;
 use mink.model.object;
 use mink.model.object.Bridge;
@@ -321,6 +326,8 @@ fun build(c: *Context) err[Fail] {
     if (sel err_landed.err) { ret err_landed; }
     val err_framed: err[Fail] = framed(c);
     if (sel err_framed.err) { ret err_framed; }
+    val err_closed: err[Fail] = closed(c);
+    if (sel err_closed.err) { ret err_closed; }
     val err_groups: err[Fail] = groups(c);
     if (sel err_groups.err) { ret err_groups; }
     val err_sections: err[Fail] = sections(c);
@@ -641,6 +648,54 @@ fun placed(c: *Context, i: usize, at: Id[Section], offset: u64) opt[Place] {
     ret opt[Place].some{Place{section: table.nth[Section]((l.out - 1)::usize), offset: l.offset + offset - moved}};
 }
 
+# run the last record of each section of unwind records across what lies
+# between it and the next such section in its output section, padding and
+# alignment both, so a reader walking the records meets no zero length
+# before their end, as a final link runs them
+fun closed(c: *Context) err[Fail] {
+    val tails: *Vector[collect.Tail] = ?c.img.live.tails;
+    var prev:  opt[collect.Tail]     = opt[collect.Tail].none{};
+    var k:     usize                 = 0;
+    for (k < vector.length[collect.Tail](tails)) {
+        val t: collect.Tail = tails.data[k];
+        k = k + 1;
+        val l: Landing = landing(c, t.at.input.index::usize, t.at.section);
+        if (l.out == 0) { cnt; }
+        if (sel prev.some) {
+            val p:  collect.Tail = prev.some;
+            val pl: Landing      = landing(c, p.at.input.index::usize, p.at.section);
+            if (pl.out == l.out) {
+                val err_run: err[Fail] = run_to(c, p, l.offset);
+                if (sel err_run.err) { ret err[Fail].err{fail.in_file(err_run.err, input.at(c.img.inputs, p.at.input).name)}; }
+            }
+        }
+        prev = opt[collect.Tail].some{t};
+    }
+    ret err[Fail].ok{};
+}
+
+# run the last record of the section of records `t` up to `to` in its output
+# section
+fun run_to(c: *Context, t: collect.Tail, to: u64) err[Fail] {
+    if (sel t.last.none) { ret err[Fail].err{fail.internal("a kept terminator lies before kept records")}; }
+    val opt_at: opt[Place] = placed(c, t.at.input.index::usize, t.at.section, t.last.some);
+    if (sel opt_at.none) { ret err[Fail].err{fail.internal("the last kept record of a section was left out")}; }
+    val made:       *Made                   = ?c.made.data[opt_at.some.section.index];
+    val size:       u64                     = vector.length[u8](?made.bytes)::u64;
+    var r:          Reader                  = reader.make("relocatable", made.bytes.data, size::usize, c.img.target.arch.order);
+    val res_framed: res[parse.Framed, Fail] = parse.framed(?r, opt_at.some.offset, size);
+    if (sel res_framed.err)        { ret err[Fail].err{res_framed.err}; }
+    if (!sel res_framed.ok.record) { ret err[Fail].err{fail.internal("a kept record frames no bytes")}; }
+    val rec: parse.Record = res_framed.ok.record;
+    if (rec.end > to)  { ret err[Fail].err{fail.internal("two sections of records overlap in their output section")}; }
+    if (rec.end == to) { ret err[Fail].ok{}; }
+    val l:      parse.Length = parse.length_of(rec);
+    val longer: u64          = l.value + (to - rec.end);
+    if (l.bytes == 4 && longer > parse.LENGTH_LIMIT) { ret err[Fail].err{fail.overflow("a record run across a gap passes what its length holds")}; }
+    binary.put_uint(?made.bytes.data[l.at::usize], longer, l.bytes::usize, c.img.target.arch.order);
+    ret err[Fail].ok{};
+}
+
 # restate the field of every kept FDE that names its CIE by the distance back
 # to it, as dropping a record between them moved one against the other
 fun framed(c: *Context) err[Fail] {
@@ -812,6 +867,8 @@ fun mapped(c: *Context, i: usize, at: Id[Symbol]) res[Mapped, Fail] {
                 if (sel res_added.err) { ret res[Mapped, Fail].err{res_added.err}; }
                 made.symbol = res_added.ok;
             }
+            val held: *Symbol = object.symbol_at(c.out, Id[Symbol]{index: made.symbol - 1});
+            held.significant    = held.significant || s.significant;
             c.mapped.data[slot] = Mapped{out: made.symbol, section: s.def.placed.section.index + 1, offset: s.def.placed.offset};
             ret res[Mapped, Fail].ok{c.mapped.data[slot]};
         }
@@ -867,11 +924,13 @@ fun copied(c: *Context, i: usize, s: *Symbol) res[opt[Symbol], Fail] {
 
 # the output symbol of the link name `n`, made from the definition resolution
 # chose, or from the first reference to a name no object defines, which a
-# later strong reference makes strong
+# later strong reference makes strong. its address is significant when any
+# input's symbol of the name is
 fun global(c: *Context, i: usize, at: Id[Symbol], s: *Symbol, n: Id[Name]) res[u32, Fail] {
     val have: u32 = c.globals.data[n.index];
     if (have != 0) {
         val out: *Symbol = object.symbol_at(c.out, Id[Symbol]{index: have - 1});
+        out.significant = out.significant || s.significant;
         if (sel out.def.undefined && sel s.def.undefined) {
             if (symbol.binds(out.binding, symbol.WEAK) && !symbol.binds(s.binding, symbol.WEAK)) { out.binding = s.binding; }
             out.visibility = symbol.merged(out.visibility, s.visibility);
@@ -901,6 +960,7 @@ fun global(c: *Context, i: usize, at: Id[Symbol], s: *Symbol, n: Id[Name]) res[u
         val common: bool       = sel copy.def.common;
         if (common) { copy.def = merged; }
     }
+    copy.significant = copy.significant || s.significant;
     val res_added: res[u32, Fail] = added(c, from_input, from, copy);
     if (sel res_added.err) { ret res_added; }
     c.globals.data[n.index] = res_added.ok;
@@ -1121,7 +1181,7 @@ fun dead(c: *Context, i: usize, o: *Object) err[Fail] {
         m = m + 1;
         if (!kept.dead) { cnt; }
         val out: *Section = object.section_at(c.out, kept.reloc.section);
-        if (!section.has(out.kind, section.DEBUG)) {
+        if (!section.describes(out.kind)) {
             ret err[Fail].err{fail.unsupported("a relocation of a kept section reaches a section the link left out")};
         }
         val res_row: res[*row.Row, Fail] = row.by_kind(c.img.relocs, kept.reloc.kind);
@@ -1145,8 +1205,14 @@ fun dead(c: *Context, i: usize, o: *Object) err[Fail] {
 # what every input carries whole: the settled traits and facts, directives,
 # notes, libraries, constant-time ranges and bridges
 fun carried(c: *Context) err[Fail] {
-    val err_traits: err[Fail] = vectors.extend[Trait](?c.out.traits, c.img.settled.traits.data, vector.length[Trait](?c.img.settled.traits));
-    if (sel err_traits.err) { ret err_traits; }
+    var t: usize = 0;
+    for (t < vector.length[Trait](?c.img.settled.traits)) {
+        val res_trait: res[Trait, Fail] = owned_trait(c, c.img.settled.traits.data[t]);
+        if (sel res_trait.err) { ret err[Fail].err{res_trait.err}; }
+        val err_trait: err[Fail] = vectors.push[Trait](?c.out.traits, res_trait.ok);
+        if (sel err_trait.err) { ret err_trait; }
+        t = t + 1;
+    }
     var k: usize = 0;
     for (k < table.count[Fact](?c.img.settled.facts)) {
         val f: *Fact = table.at[Fact](?c.img.settled.facts, table.nth[Fact](k));
@@ -1167,6 +1233,32 @@ fun carried(c: *Context) err[Fail] {
         i = i + 1;
     }
     ret err[Fail].ok{};
+}
+
+# the settled trait `t` with the bytes its setting holds owned by the output
+fun owned_trait(c: *Context, t: Trait) res[Trait, Fail] {
+    if (sel t.setting.text) {
+        val res_held: res[store.Held, Fail] = owned_held(c, ?t.setting.text);
+        if (sel res_held.err) { ret res[Trait, Fail].err{res_held.err}; }
+        ret res[Trait, Fail].ok{Trait{axis: t.axis, setting: Setting.text{res_held.ok}}};
+    }
+    if (sel t.setting.set) {
+        val res_held: res[store.Held, Fail] = owned_held(c, ?t.setting.set);
+        if (sel res_held.err) { ret res[Trait, Fail].err{res_held.err}; }
+        ret res[Trait, Fail].ok{Trait{axis: t.axis, setting: Setting.set{res_held.ok}}};
+    }
+    if (sel t.setting.pair) {
+        val res_held: res[store.Held, Fail] = owned_held(c, ?t.setting.pair.text);
+        if (sel res_held.err) { ret res[Trait, Fail].err{res_held.err}; }
+        ret res[Trait, Fail].ok{Trait{axis: t.axis, setting: Setting.pair{Paired{number: t.setting.pair.number, text: res_held.ok}}}};
+    }
+    ret res[Trait, Fail].ok{t};
+}
+
+# the bytes `h` of the settled record, owned by the output
+fun owned_held(c: *Context, h: *store.Held) res[store.Held, Fail] {
+    val b: Bytes = store.at(c.img.settled.store.data, h);
+    ret store.own(?c.out.store, b.data, b.len);
 }
 
 fun carried_of(c: *Context, i: usize, o: *Object) err[Fail] {
