@@ -117,6 +117,10 @@ use mink.model.symbol;
 # unwinds:     the image keeps the inputs' unwind records. without them it
 #              leaves out every section whose kind unwinds, so it builds no
 #              table from them
+# folded:      the sections the fold phase folded, none before it runs. a
+#              folded section never lives, nor does what lives through it,
+#              and a reference into it reaches the same place of the section
+#              kept for it, but for an unwind record's naming of its function
 pub rec In {
     inputs:      *Inputs;
     names:       *Interner;
@@ -134,6 +138,7 @@ pub rec In {
     shares:      bool;
     unbroken:    bool;
     unwinds:     bool;
+    folded:      *Folded;
 }
 
 # a function a format's loader calls by name in an output whose kind's
@@ -180,6 +185,52 @@ pub rec Superseding {
 pub rec Ref {
     input:   Id[Input];
     section: Id[Section];
+}
+
+# a section folded into another
+# ---
+# folded: the section no longer laid out
+# kept:   the section every reference to it reaches instead
+pub rec Fold {
+    folded: Ref;
+    kept:   Ref;
+}
+
+# folds: every section folded, by its input then its section
+pub rec Folded {
+    folds: Vector[Fold];
+}
+
+# an empty fold result, which the fold phase fills, whose folds allocate in `a`
+# ---
+# a:   the allocator the folds take
+# ret: the empty result, which the caller releases with dnit
+pub fun folds_init(a: *A.Allocator) Folded {
+    ret Folded{folds: vector.init[Fold](a)};
+}
+
+fun order_folds(a: *Fold, b: *Fold) i64 {
+    if (a.folded.input.index < b.folded.input.index)     { ret -1; }
+    if (a.folded.input.index > b.folded.input.index)     { ret 1; }
+    if (a.folded.section.index < b.folded.section.index) { ret -1; }
+    if (a.folded.section.index > b.folded.section.index) { ret 1; }
+    ret 0;
+}
+
+# the section the section `r` was folded into, none when it was not folded
+pub fun kept_of(f: *Folded, r: Ref) opt[Ref] {
+    var probe: Fold                = Fold{folded: r};
+    val at:    sort.SearchPosition = sort.binary_search_by[Fold](f.folds.data, vector.length[Fold](?f.folds), ?probe, order_folds);
+    if (sel at.found) { ret opt[Ref].some{f.folds.data[at.found].kept}; }
+    ret opt[Ref].none{};
+}
+
+# release the folds of a fold result
+# ---
+# f:   the result, made by init
+# ret: the failure releasing them, if any
+pub fun folds_dnit(f: *Folded) err[Fail] {
+    ret vectors.dnit[Fold](?f.folds);
 }
 
 # the bytes from start up to end of a section
@@ -272,6 +323,7 @@ val NONE: u32 = 0xFFFF_FFFF;
 # sibling:     the next section living through the same owner
 # ring:        the next member of its group
 # bridged:     the first thunk a function in it keeps alive
+# into:        for a folded section, the section kept for it, NONE otherwise
 rec Sec {
     at:          Ref;
     present:     bool;
@@ -291,6 +343,7 @@ rec Sec {
     sibling:     u32;
     ring:        u32;
     bridged:     u32;
+    into:        u32;
 }
 
 # a thunk a function keeps alive, by its input and symbol, and the next one
@@ -420,6 +473,7 @@ pub fun init(a: *A.Allocator) Live {
 #      failure or a refused allocation, else the first failure releasing the
 #      phase's own storage
 pub fun run(in: *In, out: *Live) err[Fail] {
+    clear(out);
     val a: *A.Allocator = in.inputs.a;
     var c: Context      = Context{
         in:      in,
@@ -474,6 +528,20 @@ pub fun adopt(l: *Live, s: *Inputs, made: Appended) err[Fail] {
         i = i + 1;
     }
     ret err[Fail].ok{};
+}
+
+# empty `l`, so a collection run again starts afresh
+fun clear(l: *Live) {
+    vector.clear[Ref](?l.kept);
+    vector.clear[Ref](?l.collected);
+    vector.clear[Range](?l.atoms);
+    vector.clear[Range](?l.dropped);
+    vector.clear[Framing](?l.frames);
+    vector.clear[Tail](?l.tails);
+    vector.clear[Ref](?l.unread);
+    vector.clear[bool](?l.imports);
+    vector.clear[bool](?l.reached);
+    vector.clear[bool](?l.referred);
 }
 
 # give back the storage of `l`
@@ -661,13 +729,31 @@ fun index_sections(c: *Context) err[Fail] {
                 val reaches: bool      = !section.describes(s.kind);
                 val kept:    bool      = resolve.keeps(c.in.resolved, id, s) && !left(c, o, s);
                 val err_sec: err[Fail] = vectors.push[Sec](?c.secs, Sec{
-                    at: Ref{input: id, section: sid}, present: kept && (s.kind.use.placed || marks(s, d)), placed: kept && s.kind.use.placed, disposition: d, size: section_size(o, s), reaches: reaches, dependents: NONE, sibling: NONE, ring: NONE, bridged: NONE,
+                    at: Ref{input: id, section: sid}, present: kept && (s.kind.use.placed || marks(s, d)), placed: kept && s.kind.use.placed, disposition: d, size: section_size(o, s), reaches: reaches, dependents: NONE, sibling: NONE, ring: NONE, bridged: NONE, into: NONE,
                 });
                 if (sel err_sec.err) { ret err[Fail].err{err_sec.err}; }
                 k = k + 1;
             }
         }
         i = i + 1;
+    }
+    ret index_folds(c);
+}
+
+# leave out each folded section, naming the section kept for it
+fun index_folds(c: *Context) err[Fail] {
+    val folds: *Vector[Fold] = ?c.in.folded.folds;
+    var i:     usize         = 0;
+    for (i < vector.length[Fold](folds)) {
+        val f: *Fold = ?folds.data[i];
+        i = i + 1;
+        val from: u32  = base_of(c, f.folded.input) + f.folded.section.index;
+        val to:   u32  = base_of(c, f.kept.input) + f.kept.section.index;
+        val s:    *Sec = sec_at(c, from);
+        if (!sec_at(c, to).present) { ret err[Fail].err{fail.internal("a section was folded into one collection does not keep")}; }
+        s.present = false;
+        s.placed  = false;
+        s.into    = to;
     }
     ret err[Fail].ok{};
 }
@@ -867,7 +953,7 @@ fun reach_own(c: *Context, id: Id[Input], k: Id[Symbol], addend: i64, own: bool)
         at  = opt_winning.some.binding.input;
         sym = object.symbol_at(input.object_of(c.in.inputs, at), opt_winning.some.binding.symbol);
     }
-    if (sel sym.def.placed) { ret res[Reach, Fail].ok{landing(c, at, sym.def.placed, symbol.names(sym.kind, symbol.SECTION), addend)}; }
+    if (sel sym.def.placed) { ret res[Reach, Fail].ok{landing(c, at, sym.def.placed, symbol.names(sym.kind, symbol.SECTION), addend, own)}; }
     if (sel sym.def.entry)  { ret entry_reach(c, at, sym.def.entry); }
     ret res[Reach, Fail].ok{Reach.none{}};
 }
@@ -879,14 +965,20 @@ fun entry_reach(c: *Context, id: Id[Input], e: Id[Entry]) res[Reach, Fail] {
     }
     val opt_body: opt[Place] = table.at[Entry](?o.entries, e).body;
     if (sel opt_body.none) { ret res[Reach, Fail].ok{Reach.none{}}; }
-    ret res[Reach, Fail].ok{landing(c, id, opt_body.some, false, 0)};
+    ret res[Reach, Fail].ok{landing(c, id, opt_body.some, false, 0, false)};
 }
 
 # the spot `p` of `id` names, `addend` bytes on for a place named by its
-# section, held within the section
-fun landing(c: *Context, id: Id[Input], p: Place, place: bool, addend: i64) Reach {
-    val flat: u32  = base_of(c, id) + p.section.index;
-    val s:    *Sec = sec_at(c, flat);
+# section, held within the section. a place in a folded section lands on the
+# same place of the section kept for it, but where `own` asks for the code an
+# unwind record describes, which is gone
+fun landing(c: *Context, id: Id[Input], p: Place, place: bool, addend: i64, own: bool) Reach {
+    var flat: u32  = base_of(c, id) + p.section.index;
+    var s:    *Sec = sec_at(c, flat);
+    if (!s.present && s.into != NONE && !own) {
+        flat = s.into;
+        s    = sec_at(c, flat);
+    }
     if (!s.present) { ret Reach.gone{}; }
     var off: u64 = p.offset;
     if (place) {
