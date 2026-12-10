@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-10
+
+### Fixed
+
+- COFF naming answered a merged literal key as plain `.rdata`, so the select-any split 0.8.0 added never ran on objects from a producer such as masc. Merged keys now keep their merge disposition, and the writer cuts them into select-any sections (#831).
+
 ## [0.8.0] - 2026-12-10
 
 ### Added
