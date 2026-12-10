@@ -16,6 +16,17 @@
 # the sections depending on them fold together one for one, and one with a
 # dependent that may not fold folds with no other. a format with no fold
 # rows folds nothing.
+#
+# a row the format always folds, as a SPIR-V link holds each type once, folds
+# in every link. an asked row is identical code folding, which folds only as
+# the link's folding mode asks, and a mode that keeps significance leaves
+# out every section whose address is significant, so two different functions
+# never compare equal. an address is significant when a reference of a live
+# section that does not only describe code takes it, by any relocation but
+# one that transfers control to it, or when the section defines an exported
+# definition, the entry or a name the link keeps. a section holding a byte
+# collection dropped folds with no other, as its kept bytes are laid out
+# apart from their place in the section.
 
 use std.collections.sort;
 use std.types.bool.bool;
@@ -25,6 +36,8 @@ use std.types.error.err;
 use std.types.option.opt;
 use std.types.result.res;
 use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
 
 use A: std.allocator;
 use std.collections.vector;
@@ -32,6 +45,8 @@ use std.collections.vector.Vector;
 
 use mink.base.fail;
 use mink.base.fail.Fail;
+use mink.base.intern;
+use mink.base.intern.Interner;
 use mink.base.intern.Name;
 use mink.base.store.Bytes;
 use mink.base.table;
@@ -39,12 +54,18 @@ use mink.base.table.Id;
 use mink.base.vectors;
 use mink.catalog.arch.Arch;
 use mink.catalog.kind;
+use mink.link.collect.Fold;
+use mink.link.collect.Folded;
 use mink.link.collect.Live;
+use mink.link.collect.Range;
 use mink.link.collect.Ref;
+use mink.link.exporting;
 use mink.link.input;
 use mink.link.input.Input;
 use mink.link.input.Inputs;
+use mink.link.options.Folding;
 use mink.link.resolve;
+use mink.link.resolve.Binding;
 use mink.link.resolve.Resolved;
 use link_rows: mink.link.rows;
 use mink.link.rows.Rows;
@@ -74,10 +95,12 @@ pub tag Equality: u8 {
 
 pub val CONTENTS: Equality = Equality.contents{};
 
-# the sections of kind `kind` may fold, decided equal by `equal`
+# the sections of kind `kind` may fold, decided equal by `equal`, always or,
+# when `asked`, as the link's folding mode asks
 pub rec Rule {
     kind:  *section.Kind;
     equal: *Equality;
+    asked: bool;
 }
 
 # the fold rows of a format, at most one per section kind
@@ -89,20 +112,6 @@ pub rec Rules {
 # the rows of a format whose sections never fold
 pub val NONE: Rules = Rules{rows: nil, count: 0};
 
-# a section folded into another
-# ---
-# folded: the section no longer laid out
-# kept:   the section every reference to it reaches instead
-pub rec Fold {
-    folded: Ref;
-    kept:   Ref;
-}
-
-# folds: every section folded, by its input then its section
-pub rec Folded {
-    folds: Vector[Fold];
-}
-
 # inputs:   the input set
 # resolved: where every name is defined, which a relocation's target reaches
 # live:     the sections that survived collection, which alone may fold
@@ -110,6 +119,13 @@ pub rec Folded {
 #           where a relocation's field lies and what its addend is
 # arch:     the architecture, whose byte order the fields are in
 # rules:    the output format's fold rows
+# folding:  how far the link folds the asked rows
+# names:    the link's names, which the entry and the kept names are found in
+# entry:    the entry symbol, nil for none
+# keep:     the names the link keeps
+# count:    how many
+# exports:  the image exports the definitions its format's link chooses
+# directed: the format's link exports by directive rather than visibility
 pub rec In {
     inputs:   *Inputs;
     resolved: *Resolved;
@@ -117,14 +133,13 @@ pub rec In {
     rows:     *Rows;
     arch:     *Arch;
     rules:    *Rules;
-}
-
-# an empty fold result whose folds allocate in `a`
-# ---
-# a:   the allocator the folds take
-# ret: the empty result, which the caller releases with dnit
-pub fun init(a: *A.Allocator) Folded {
-    ret Folded{folds: vector.init[Fold](a)};
+    folding:  *Folding;
+    names:    *Interner;
+    entry:    str;
+    keep:     *str;
+    count:    usize;
+    exports:  bool;
+    directed: bool;
 }
 
 # by input, then by section within it
@@ -134,26 +149,6 @@ fun order_refs(a: *Ref, b: *Ref) i64 {
     if (a.section.index < b.section.index) { ret -1; }
     if (a.section.index > b.section.index) { ret 1; }
     ret 0;
-}
-
-fun order_folds(a: *Fold, b: *Fold) i64 {
-    ret order_refs(?a.folded, ?b.folded);
-}
-
-# the section the section `r` was folded into, none when it was not folded
-pub fun kept_of(f: *Folded, r: Ref) opt[Ref] {
-    var probe: Fold                = Fold{folded: r};
-    val at:    sort.SearchPosition = sort.binary_search_by[Fold](f.folds.data, vector.length[Fold](?f.folds), ?probe, order_folds);
-    if (sel at.found) { ret opt[Ref].some{f.folds.data[at.found].kept}; }
-    ret opt[Ref].none{};
-}
-
-# release the folds of a fold result
-# ---
-# f:   the result, made by init
-# ret: the failure releasing them, if any
-pub fun dnit(f: *Folded) err[Fail] {
-    ret vectors.dnit[Fold](?f.folds);
 }
 
 # a section that may fold
@@ -208,6 +203,9 @@ rec Sig {
 # starts: the index in slots of each input's first section
 # slots:  the candidate of each section of each input, plus one, zero for a
 #         section that may not fold
+# marks:  per section of each input, by its index in slots, whether it is
+#         live, whether collection dropped a byte of it and whether its
+#         address is significant, as the LIVE, CUT and SIGNIFICANT bits
 # spans:  where each candidate's signature lies in words: its start, then its
 #         length, two words per candidate
 rec Context {
@@ -217,6 +215,7 @@ rec Context {
     owns:    Vector[Own];
     starts:  Vector[u32];
     slots:   Vector[u32];
+    marks:   Vector[u8];
     words:   Vector[u64];
     spans:   Vector[usize];
     sigs:    Vector[Sig];
@@ -228,6 +227,7 @@ rec Context {
 pub fun run(in: *In, out: *Folded) err[Fail] {
     vector.clear[Fold](?out.folds);
     if (in.rules.count == 0) { ret err[Fail].ok{}; }
+    if (!folds_any(in))      { ret err[Fail].ok{}; }
     val a: *A.Allocator = in.inputs.a;
     var c: Context      = Context{
         in:      in,
@@ -236,6 +236,7 @@ pub fun run(in: *In, out: *Folded) err[Fail] {
         owns:    vector.init[Own](a),
         starts:  vector.init[u32](a),
         slots:   vector.init[u32](a),
+        marks:   vector.init[u8](a),
         words:   vector.init[u64](a),
         spans:   vector.init[usize](a),
         sigs:    vector.init[Sig](a),
@@ -248,10 +249,21 @@ pub fun run(in: *In, out: *Folded) err[Fail] {
     err_first = fail.kept(err_first, vectors.dnit[Own](?c.owns));
     err_first = fail.kept(err_first, vectors.dnit[u32](?c.starts));
     err_first = fail.kept(err_first, vectors.dnit[u32](?c.slots));
+    err_first = fail.kept(err_first, vectors.dnit[u8](?c.marks));
     err_first = fail.kept(err_first, vectors.dnit[u64](?c.words));
     err_first = fail.kept(err_first, vectors.dnit[usize](?c.spans));
     err_first = fail.kept(err_first, vectors.dnit[Sig](?c.sigs));
     ret fail.kept(err_first, vectors.dnit[u8](?c.scratch));
+}
+
+# whether any fold row folds in the link
+fun folds_any(in: *In) bool {
+    var i: usize = 0;
+    for (i < in.rules.count) {
+        if (!in.rules.rows[i].asked || in.folding.folds) { ret true; }
+        i = i + 1;
+    }
+    ret false;
 }
 
 # find the candidates, list their sites and dependents, refine their classes
@@ -277,14 +289,168 @@ fun work(c: *Context, out: *Folded) err[Fail] {
     ret folded(c, classes, out);
 }
 
-# the fold row of the kind `k`, none when its sections may not fold
-fun rule_of(r: *Rules, k: *section.Kind) opt[u32] {
+# the fold row of the kind `k` the link folds by, none when its sections may
+# not fold
+fun rule_of(r: *Rules, f: *Folding, k: *section.Kind) opt[u32] {
     var i: usize = 0;
     for (i < r.count) {
-        if (r.rows[i].kind == k) { ret opt[u32].some{i::u32}; }
+        if (r.rows[i].kind == k && (!r.rows[i].asked || f.folds)) { ret opt[u32].some{i::u32}; }
         i = i + 1;
     }
     ret opt[u32].none{};
+}
+
+val LIVE:        u8 = 1;
+val CUT:         u8 = 2;
+val SIGNIFICANT: u8 = 4;
+
+# whether the link folds any asked row, so which addresses are significant
+# decides what folds
+fun asks(c: *Context) bool {
+    if (!c.in.folding.folds || !c.in.folding.significant) { ret false; }
+    var i: usize = 0;
+    for (i < c.in.rules.count) {
+        if (c.in.rules.rows[i].asked) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# the index in marks of the section `r`, none past the sections of an object
+fun mark_at(c: *Context, r: Ref) opt[usize] {
+    if (r.input.index::usize >= vector.length[u32](?c.starts)) { ret opt[usize].none{}; }
+    val at: usize = c.starts.data[r.input.index]::usize + r.section.index::usize;
+    if (at >= vector.length[u8](?c.marks)) { ret opt[usize].none{}; }
+    ret opt[usize].some{at};
+}
+
+fun set_mark(c: *Context, r: Ref, bit: u8) {
+    val opt_at: opt[usize] = mark_at(c, r);
+    if (sel opt_at.some) { c.marks.data[opt_at.some] = c.marks.data[opt_at.some] | bit; }
+}
+
+fun set_significant(c: *Context, r: Ref) {
+    set_mark(c, r, SIGNIFICANT);
+}
+
+# mark live every section collection kept, cut every one collection dropped
+# a byte of and, where the link keeps significance, significant every one
+# whose address is
+fun mark_sections(c: *Context, total: usize) err[Fail] {
+    val err_grow: err[Fail] = vectors.grow[u8](?c.marks, total);
+    if (sel err_grow.err) { ret err[Fail].err{err_grow.err}; }
+    val live: *Vector[Ref] = ?c.in.live.kept;
+    var i:    usize        = 0;
+    for (i < vector.length[Ref](live)) {
+        val opt_at: opt[usize] = mark_at(c, live.data[i]);
+        if (sel opt_at.some) { c.marks.data[opt_at.some] = c.marks.data[opt_at.some] | LIVE; }
+        i = i + 1;
+    }
+    val dropped: *Vector[Range] = ?c.in.live.dropped;
+    i = 0;
+    for (i < vector.length[Range](dropped)) {
+        set_mark(c, dropped.data[i].at, CUT);
+        i = i + 1;
+    }
+    if (!asks(c)) { ret err[Fail].ok{}; }
+    val err_taken: err[Fail] = taken(c);
+    if (sel err_taken.err) { ret err_taken; }
+    val err_rooted: err[Fail] = rooted(c);
+    if (sel err_rooted.err) { ret err_rooted; }
+    ret exported(c);
+}
+
+# mark significant every section whose address a reference of a live section that
+# does not only describe code takes, by any relocation but a marker or one
+# that transfers control
+fun taken(c: *Context) err[Fail] {
+    val inputs: *Inputs = c.in.inputs;
+    var i:      usize   = 0;
+    for (i < input.count(inputs)) {
+        val id: Id[Input] = table.nth[Input](i);
+        val o:  *Object   = input.object_of(inputs, id);
+        i = i + 1;
+        if (o == nil) { cnt; }
+        var k: usize = 0;
+        for (k < table.count[Reloc](?o.relocs)) {
+            val rel: *Reloc = table.at[Reloc](?o.relocs, table.nth[Reloc](k));
+            k = k + 1;
+            if (reloc.has(rel.kind, reloc.MARKER) || reloc.has(rel.kind, reloc.TRANSFERS)) { cnt; }
+            val opt_from: opt[usize] = mark_at(c, Ref{input: id, section: rel.section});
+            if (sel opt_from.none)                         { cnt; }
+            if ((c.marks.data[opt_from.some] & LIVE) == 0) { cnt; }
+            val from: *Section = object.section_at(o, rel.section);
+            if (section.describes(from.kind) || section.has(from.kind, section.UNWIND)) { cnt; }
+            if (sel rel.target.symbol)                                                  { symbol_significant(c, id, rel.target.symbol); }
+            or (sel rel.target.entry)                                                   { entry_significant(c, id, rel.target.entry); }
+            if (sel rel.minus.some)                                                     { symbol_significant(c, id, rel.minus.some); }
+        }
+    }
+    ret err[Fail].ok{};
+}
+
+# mark significant the section the symbol `s` of the input `id` is defined in, an
+# external symbol's by the definition it binds to
+fun symbol_significant(c: *Context, id: Id[Input], s: Id[Symbol]) {
+    var at:          Id[Input]        = id;
+    var sy:          Id[Symbol]       = s;
+    val opt_winning: opt[resolve.Won] = resolve.winning(c.in.resolved, id, s);
+    if (sel opt_winning.some) {
+        at = opt_winning.some.binding.input;
+        sy = opt_winning.some.binding.symbol;
+    }
+    val o: *Object = input.object_of(c.in.inputs, at);
+    if (o == nil)                                           { ret; }
+    if (sy.index::usize >= table.count[Symbol](?o.symbols)) { ret; }
+    val sym: *Symbol = object.symbol_at(o, sy);
+    if (sel sym.def.placed) { set_significant(c, Ref{input: at, section: sym.def.placed.section}); }
+    or (sel sym.def.entry)  { entry_significant(c, at, sym.def.entry); }
+}
+
+# mark significant the section the body of the entry `e` of the input `id` lies in
+fun entry_significant(c: *Context, id: Id[Input], e: Id[Entry]) {
+    val o: *Object = input.object_of(c.in.inputs, id);
+    if (o == nil)                                         { ret; }
+    if (e.index::usize >= table.count[Entry](?o.entries)) { ret; }
+    val opt_body: opt[Place] = table.at[Entry](?o.entries, e).body;
+    if (sel opt_body.some) { set_significant(c, Ref{input: id, section: opt_body.some.section}); }
+}
+
+# mark significant the sections defining the entry and each name the link keeps
+fun rooted(c: *Context) err[Fail] {
+    name_significant(c, c.in.entry);
+    var i: usize = 0;
+    for (i < c.in.count) {
+        name_significant(c, c.in.keep[i]);
+        i = i + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+fun name_significant(c: *Context, name: str) {
+    if (name == nil) { ret; }
+    val opt_find: opt[Id[Name]] = intern.find(c.in.names, name, str_len(name));
+    if (sel opt_find.none) { ret; }
+    val opt_bound: opt[resolve.Won] = resolve.bound(c.in.resolved, opt_find.some);
+    if (sel opt_bound.none) { ret; }
+    symbol_significant(c, opt_bound.some.binding.input, opt_bound.some.binding.symbol);
+}
+
+# mark significant the section of every definition the image exports
+fun exported(c: *Context) err[Fail] {
+    var chosen:     Vector[bool] = vector.init[bool](c.in.inputs.a);
+    val err_chosen: err[Fail]    = exporting.exported(c.in.inputs, c.in.names, c.in.resolved, c.in.exports, c.in.directed, ?chosen);
+    if (sel err_chosen.ok) {
+        var k: usize = 0;
+        for (k < vector.length[bool](?chosen)) {
+            if (chosen.data[k]) {
+                val b: *Binding = table.at[Binding](?c.in.resolved.bindings, table.nth[Binding](k));
+                symbol_significant(c, b.input, b.symbol);
+            }
+            k = k + 1;
+        }
+    }
+    ret fail.kept(err_chosen, vectors.dnit[bool](?chosen));
 }
 
 # every surviving section of a fold row, by input then section, and the slot
@@ -303,6 +469,8 @@ fun candidates(c: *Context) err[Fail] {
     }
     val err_grow: err[Fail] = vectors.grow[u32](?c.slots, total);
     if (sel err_grow.err) { ret err[Fail].err{err_grow.err}; }
+    val err_marked: err[Fail] = mark_sections(c, total);
+    if (sel err_marked.err) { ret err_marked; }
     val live: *Vector[Ref] = ?c.in.live.kept;
     i = 0;
     for (i < vector.length[Ref](live)) {
@@ -310,8 +478,14 @@ fun candidates(c: *Context) err[Fail] {
         val o: *Object = input.object_of(inputs, r.input);
         i = i + 1;
         if (o == nil) { cnt; }
-        val opt_rule: opt[u32] = rule_of(c.in.rules, object.section_at(o, r.section).kind);
+        val opt_rule: opt[u32] = rule_of(c.in.rules, c.in.folding, object.section_at(o, r.section).kind);
         if (sel opt_rule.none) { cnt; }
+        val opt_mark: opt[usize] = mark_at(c, r);
+        if (sel opt_mark.some) {
+            val m: u8 = c.marks.data[opt_mark.some];
+            if ((m & CUT) != 0)                                                 { cnt; }
+            if ((m & SIGNIFICANT) != 0 && c.in.rules.rows[opt_rule.some].asked) { cnt; }
+        }
         val err_cands_pushed: err[Fail] = vectors.push[Cand](?c.cands, Cand{at: r, rule: opt_rule.some});
         if (sel err_cands_pushed.err) { ret err[Fail].err{err_cands_pushed.err}; }
     }
