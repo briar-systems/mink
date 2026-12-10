@@ -9,6 +9,18 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-10
+
+### Added
+
+- PE delay-loaded imports. A link names the DLLs to load on first call through `Options.delayed` (`--delay-load <dll>`) or a `.drectve` `/DELAYLOAD:<dll>`, read and written as the neutral directive kind `delay`. Imports from a marked library carry the `DELAYED` binding capability and go through the delay IAT. The PE image gets the delay import directory, its name and hint tables, a thunk per slot and a tail merge per DLL that saves every argument register, for x64 and ARM64, with function table entries so an exception the binder raises unwinds through the tail merge. The binder, `__delayLoadHelper2`, is pulled from the archives when something is delayed, and the link is refused when nothing defines it. Delaying a data import, a delayed DLL in an ARM64EC image, and a delayed name on a format without delay loading are refused. The per-format rules live in `src/link/coff/convention.mach` (#231).
+- PE images define `__ImageBase` at the DOS header when a reference reaches it. An input's own definition displaces it (#231).
+- COFF objects write merged strings and constants the way MSVC does: each literal gets its own select-any COMDAT `.rdata` section, named `??_C@_0`/`??_C@_1` for strings and `__real@`, `__xmm@` and `__ymm@` for constants, so equal literals fold across objects, clang-cl's included. Like MSVC's, a long string's name spells its start, length and JamCRC, so two different long strings share a name only on a checksum collision. Two literals with one name and different bytes in one object are refused (#231).
+
+### Changed
+
+- The refusal of references nothing defines carries the first undefined name as its subject, so a caller can point it at a declaration. Every resolve refusal about one link name now carries that name as its subject: two claims on a symbol, the versioned-symbol refusals, a plain name that spells a versioned one, a fallback cycle, a local fallback with no definition, and a common symbol with an alignment that is not a power of two (#826).
+
 ## [0.7.1] - 2026-12-10
 
 ### Fixed
