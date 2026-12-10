@@ -133,6 +133,7 @@ use mink.lower.unwind.pointer.Field;
 use mink.lower.unwind.pointer.Relocated;
 use mink.lower.unwind.pointer.Width;
 use mink.model.directive;
+use mink.model.dwarf;
 use mink.model.frame;
 use mink.model.frame.Destinations;
 use mink.model.line;
@@ -439,12 +440,13 @@ pub fun platform_of(e: *Env) opt[u32] {
     ret opt[u32].none{};
 }
 
-# how garbage collection treats a section: unwind records live with the code
-# they describe, bytes nothing loads are kept whole, and a loaded section is
-# split into its atoms when every symbol starts one
-fun disposition_of(k: *section.Kind, flags: section.Flags, subsections: bool) *section.Disposition {
+# how garbage collection treats a section named `name`: unwind records live
+# with the code they describe, debug information as its name says
+# (`dwarf.disposition_of`), and a loaded section is split into its atoms
+# when every symbol starts one
+fun disposition_of(k: *section.Kind, name: Bytes, subsections: bool) *section.Disposition {
     if (section.has(k, section.UNWIND)) { ret ?section.RECORDS; }
-    if (section.describes(k))           { ret ?section.ROOT; }
+    if (section.describes(k))           { ret dwarf.disposition_of(View{data: name.data, len: name.len}); }
     if (subsections)                    { ret ?section.SPLIT; }
     ret ?section.WHOLE;
 }
@@ -860,7 +862,7 @@ fun section_in(c: *Conv, i: usize) err[Fail] {
         align:       1::u64 << s.align::u64,
         entsize:     entsize,
         contents:    contents,
-        disposition: disposition_of(kind, flags, c.subsections),
+        disposition: disposition_of(kind, name, c.subsections),
     });
     if (sel res_added.err) { ret err[Fail].err{res_added.err}; }
     ret section_facts(c, s, kind, flags, entsize, res_added.ok.index::u64, type, attrs);
@@ -1097,11 +1099,10 @@ fun stand_in(c: *Conv, sec: u32) res[Id[object.Symbol], Fail] {
 # the target a relocation that names section `sec` at offset `at` resolves
 # to: the atom holding the offset when every symbol starts one, the section's
 # stand-in otherwise, each with the offset left past the target. a section a
-# link cuts into entries is the stand-in always, as its entries and not its
+# link cuts by its bytes is the stand-in always, as its entries and not its
 # symbols are what the address names, so a link finds the entry by its byte
 fun resolve(c: *Conv, sec: u32, at: i64) res[object.Reloc, Fail] {
-    val cut: bool = object.section_at(c.o, Id[object.Section]{index: sec}).kind.entries != nil;
-    if (c.subsections && at >= 0 && !cut) {
+    if (c.subsections && at >= 0 && !cut_by_bytes(c, sec)) {
         val opt_atom_at: opt[*Atom] = atom_at(?c.atoms, sec, at:~u64);
         if (sel opt_atom_at.some) {
             ret res[object.Reloc, Fail].ok{object.Reloc{target: Target.symbol{Id[object.Symbol]{index: opt_atom_at.some.sym}}, addend: at - (opt_atom_at.some.offset:~i64)}};
@@ -1110,6 +1111,30 @@ fun resolve(c: *Conv, sec: u32, at: i64) res[object.Reloc, Fail] {
     val res_stand_in: res[Id[object.Symbol], Fail] = stand_in(c, sec);
     if (sel res_stand_in.err) { ret res[object.Reloc, Fail].err{res_stand_in.err}; }
     ret res[object.Reloc, Fail].ok{object.Reloc{target: Target.symbol{res_stand_in.ok}, addend: at}};
+}
+
+# whether a link cuts section `sec` by its bytes, into entries or into DWARF
+# contributions, rather than by its symbols
+fun cut_by_bytes(c: *Conv, sec: u32) bool {
+    val x: *object.Section = object.section_at(c.o, Id[object.Section]{index: sec});
+    ret x.kind.entries != nil || section.treats(x.disposition, section.CONTRIBUTIONS);
+}
+
+# the target and addend of a relocation naming the symbol `sym` with
+# `addend`: the symbol, or where it lies in a section a link cuts into DWARF
+# contributions, the section's stand-in and the symbol's offset with the
+# addend, as an arm64 assembler names every place by a symbol and the byte
+# the address reaches, not the symbol, names the contribution
+fun bytewise(c: *Conv, sym: u32, addend: i64) res[object.Reloc, Fail] {
+    val named: object.Reloc = object.Reloc{target: Target.symbol{Id[object.Symbol]{index: sym}}, addend: addend};
+    if (sym::usize >= table.count[object.Symbol](?c.o.symbols)) { ret res[object.Reloc, Fail].ok{named}; }
+    val d: Definition = object.symbol_at(c.o, Id[object.Symbol]{index: sym}).def;
+    if (!sel d.placed) { ret res[object.Reloc, Fail].ok{named}; }
+    val x: *object.Section = object.section_at(c.o, d.placed.section);
+    if (!section.treats(x.disposition, section.CONTRIBUTIONS)) { ret res[object.Reloc, Fail].ok{named}; }
+    val res_stand_in: res[Id[object.Symbol], Fail] = stand_in(c, d.placed.section.index);
+    if (sel res_stand_in.err) { ret res[object.Reloc, Fail].err{res_stand_in.err}; }
+    ret res[object.Reloc, Fail].ok{object.Reloc{target: Target.symbol{res_stand_in.ok}, addend: addend + (d.placed.offset:~i64)}};
 }
 
 # whether `t` is a symbol standing for a section, which the writer puts back
@@ -1243,8 +1268,12 @@ fun reloc_in(c: *Conv, n: usize, s: *model.Section, bytes: Bytes, k: usize, carr
             val res_addend: res[i64, Fail] = engine.addend(r, ?site, 0);
             if (sel res_addend.err) { ret res[usize, Fail].err{res_addend.err}; }
             out.addend = res_addend.ok;
-            if (macho_pairs.counts_from_section(c.pair, r.key)) {
-                out.addend = out.addend + (place:~i64);
+            if (macho_pairs.counts_from_section(c.pair, r.key)) { out.addend = out.addend + (place:~i64); }
+            val res_named: res[object.Reloc, Fail] = bytewise(c, res_reloc_target.ok.symbol.index, out.addend);
+            if (sel res_named.err) { ret res[usize, Fail].err{res_named.err}; }
+            out.target = res_named.ok.target;
+            out.addend = res_named.ok.addend;
+            if (out.addend != res_addend.ok) {
                 val err_put_addend: err[Fail] = engine.put_addend(r, ?site, out.addend);
                 if (sel err_put_addend.err) { ret res[usize, Fail].err{err_put_addend.err}; }
             }
@@ -1329,7 +1358,10 @@ fun difference(c: *Conv, site: *Site, add: *Row, plus: model.RelocTarget, minus:
         out.addend = out.addend + (section_at(c, res_pos.ok).addr:~i64);
     }
     if (sel plus.symbol) {
-        out.target = Target.symbol{Id[object.Symbol]{index: plus.symbol.index}};
+        val res_named: res[object.Reloc, Fail] = bytewise(c, plus.symbol.index, out.addend);
+        if (sel res_named.err) { ret res[object.Reloc, Fail].err{res_named.err}; }
+        out.target = res_named.ok.target;
+        out.addend = res_named.ok.addend;
     }
     or (sel plus.section) {
         val res_pos: res[usize, Fail] = ordinal_of(c, plus.section);
