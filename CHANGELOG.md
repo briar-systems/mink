@@ -9,6 +9,23 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
+### Added
+
+- Identical code folding, `--icf none|safe|all`, on ELF, COFF, Mach-O and wasm. `link.options.folding_named` and `folding_at` let a build tool offer and parse the modes. COFF folds `.text` with its `.pdata` and `.xdata`, Mach-O folds per atom, and constant-time ranges are part of what two candidates must match, so constant-time and ordinary code never fold together. Under `safe`, an object that states address significance is read by its flags and one that states none falls back to its relocations, where a reference that is not a pure control transfer keeps its target apart. Folded code's unwind entries, FDEs, data in code and function starts drop with it, and its DWARF is left dead so `llvm-dwarfdump --verify` stays clean (#231).
+- Address significance as data of the neutral model: `Symbol.significant` under `Object.significance`. Every reader raises it from the object's table (ELF `SHT_LLVM_ADDRSIG`, COFF `.llvm_addrsig`, Mach-O `__DATA,__llvm_addrsig`) and every writer lowers it back in the same form, so it survives a round trip and a conversion between formats (#231).
+- GNU section and image bounds (`__start_`/`__stop_` and the image bounds), a build id (an ELF note and a PE RSDS record, both from sha256), and the neutral linker directives (#231).
+- Merged-string temporaries are written as `.L` local symbols (#231).
+
+### Changed
+
+- A Mach-O object gives each atom its own DWARF unit, so collection cuts the units of the atoms it drops instead of keeping them at address 0. The Mach-O reader gives `__DWARF` sections the DWARF disposition by role, and a reference into a contributions section follows the cut (#794).
+
+### Removed
+
+- The address significance section kind and its consume and naming rows. Significance is carried as symbol flags, so nothing produces the section (#231).
+
 ## [0.6.1] - 2026-12-10
 
 ### Fixed
