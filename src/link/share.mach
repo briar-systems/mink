@@ -1,0 +1,208 @@
+# the classes of a shared space: the entries that say the same thing
+#
+# a format may share the entries of one space that say the same thing, each
+# run of them standing for one run of indices, as a wasm link holds each type
+# once. the format's sharing row writes what identifies a run, naming the
+# entries before it in the space by their classes, so two inputs that number
+# the same entries differently give one key. runs are classed in input order,
+# and a run whose key an earlier run gave takes that run's classes, entry for
+# entry, so two entries say the same thing exactly when they hold one class.
+# what a link decides by an entry's meaning rather than its place, as the
+# fold phase reads a function's signature, compares classes, and the assign
+# phase numbers each class once. only the entries of an input the image links
+# take a class, never those of a shared library.
+
+use std.collections.vector;
+use std.collections.vector.Vector;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+use A: std.allocator;
+
+use mink.base.fail;
+use mink.base.fail.Fail;
+use mink.base.intern;
+use mink.base.intern.Interner;
+use mink.base.intern.Name;
+use mink.base.table;
+use mink.base.table.Id;
+use mink.base.vectors;
+use mink.bytes.reader.LITTLE;
+use mink.bytes.sink;
+use mink.bytes.sink.Sink;
+use mink.link.input;
+use mink.link.input.Input;
+use mink.link.input.Inputs;
+use mink.link.resolve;
+use mink.link.resolve.Resolved;
+use mink.model.object.Entry;
+use mink.model.object.Object;
+use mink.model.space.Space;
+
+# how a format shares the entries of one space that say the same thing, each
+# run of them taking one run of classes
+# ---
+# space: the space
+# group: writes to the sink what identifies the run the entry of the object
+#        heads, naming the entries before it in the space by their classes
+#        so far, and answers how many entries the run holds
+pub rec Sharing {
+    space: *Space;
+    group: fun(*Object, Id[Input], usize, *Shared, *Sink) res[usize, Fail];
+}
+
+# a:       the allocator its storage and the keys' scratch are drawn from
+# firsts:  the index in classes of each input's first entry
+# classes: the class of each entry of each input, plus one, zero for one of
+#          another space or of an input the image does not link
+# keys:    the key of each run classed so far
+# heads:   per key, the class of its run's first entry, plus one
+# count:   how many classes there are
+pub rec Shared {
+    a:       *A.Allocator;
+    firsts:  Vector[u32];
+    classes: Vector[u32];
+    keys:    Interner;
+    heads:   Vector[u32];
+    count:   u32;
+}
+
+# an empty record whose storage is drawn from `a`
+pub fun init(a: *A.Allocator) Shared {
+    ret Shared{
+        a:       a,
+        firsts:  vector.init[u32](a),
+        classes: vector.init[u32](a),
+        keys:    intern.init(a),
+        heads:   vector.init[u32](a),
+    };
+}
+
+# give back the storage of `s`
+# ---
+# s:   the record to release
+# ret: the first failure releasing any of its tables
+pub fun dnit(s: *Shared) err[Fail] {
+    var err_first: err[Fail] = vectors.dnit[u32](?s.firsts);
+    err_first = fail.kept(err_first, vectors.dnit[u32](?s.classes));
+    err_first = fail.kept(err_first, intern.dnit(?s.keys));
+    ret fail.kept(err_first, vectors.dnit[u32](?s.heads));
+}
+
+# the class of the entry `e` of the input `in`, none for an entry the space
+# does not share or that has no class yet
+pub fun class_of(s: *Shared, in: Id[Input], e: Id[Entry]) opt[u32] {
+    val inputs: usize = vector.length[u32](?s.firsts);
+    if (in.index::usize >= inputs) { ret opt[u32].none{}; }
+    val first: usize = s.firsts.data[in.index]::usize;
+    var end:   usize = vector.length[u32](?s.classes);
+    if (in.index::usize + 1 < inputs)  { end = s.firsts.data[in.index + 1]::usize; }
+    if (e.index::usize >= end - first) { ret opt[u32].none{}; }
+    val n: u32 = s.classes.data[first + e.index::usize];
+    if (n == 0) { ret opt[u32].none{}; }
+    ret opt[u32].some{n - 1};
+}
+
+# class the entries of the space `sharing` shares, of every input the image
+# links, into `out`, which is emptied first. a refusal leaves it empty
+# ---
+# inputs:   the input set
+# resolved: the resolution, which says which inputs are shared libraries
+# sharing:  the format's sharing row, none where it shares no space
+# out:      the classes
+pub fun run(inputs: *Inputs, resolved: *Resolved, sharing: opt[*Sharing], out: *Shared) err[Fail] {
+    clear(out);
+    if (sel sharing.none) { ret err[Fail].ok{}; }
+    val err_classed: err[Fail] = classed(inputs, resolved, sharing.some, out);
+    if (sel err_classed.err) { clear(out); }
+    ret err_classed;
+}
+
+fun clear(s: *Shared) {
+    vector.clear[u32](?s.firsts);
+    vector.clear[u32](?s.classes);
+    intern.truncate(?s.keys, 0);
+    vector.clear[u32](?s.heads);
+    s.count = 0;
+}
+
+# the object an input links into the image, nil for a container or a shared
+# library
+fun linked(inputs: *Inputs, resolved: *Resolved, id: Id[Input]) *Object {
+    if (resolve.library(resolved, id)) { ret nil; }
+    ret input.object_of(inputs, id);
+}
+
+fun classed(inputs: *Inputs, resolved: *Resolved, s: *Sharing, out: *Shared) err[Fail] {
+    var entries: usize = 0;
+    var i:       usize = 0;
+    for (i < input.count(inputs)) {
+        if (entries > 0xFFFF_FFFF) { ret err[Fail].err{fail.overflow("a link holds more entries than an id reaches")}; }
+        val err_pushed: err[Fail] = vectors.push[u32](?out.firsts, entries::u32);
+        if (sel err_pushed.err) { ret err_pushed; }
+        val o: *Object = linked(inputs, resolved, table.nth[Input](i));
+        if (o != nil) { entries = entries + table.count[Entry](?o.entries); }
+        i = i + 1;
+    }
+    val err_grow: err[Fail] = vectors.grow[u32](?out.classes, entries);
+    if (sel err_grow.err) { ret err_grow; }
+    i = 0;
+    for (i < input.count(inputs)) {
+        val id: Id[Input] = table.nth[Input](i);
+        val o:  *Object   = linked(inputs, resolved, id);
+        i = i + 1;
+        if (o == nil) { cnt; }
+        var k: usize = 0;
+        for (k < table.count[Entry](?o.entries)) {
+            if (table.at[Entry](?o.entries, table.nth[Entry](k)).space != s.space) {
+                k = k + 1;
+                cnt;
+            }
+            val res_run: res[usize, Fail] = run_at(o, id, k, s, out);
+            if (sel res_run.err) { ret err[Fail].err{fail.in_file(fail.in_indexed(res_run.err, "entry", k::u64), input.at(inputs, id).name)}; }
+            k = k + res_run.ok;
+        }
+    }
+    ret err[Fail].ok{};
+}
+
+# class the run the entry `k` of `o` heads, answering how many entries it holds
+fun run_at(o: *Object, id: Id[Input], k: usize, s: *Sharing, out: *Shared) res[usize, Fail] {
+    var key:       Sink             = sink.init(out.a, LITTLE);
+    val res_group: res[usize, Fail] = s.group(o, id, k, out, ?key);
+    var err_given: err[Fail]        = err[Fail].ok{};
+    if (sel res_group.ok) { err_given = given(o, id, k, res_group.ok, ?key, out); }
+    err_given = fail.kept(err_given, sink.dnit(?key));
+    if (sel res_group.err) { ret res_group; }
+    if (sel err_given.err) { ret res[usize, Fail].err{err_given.err}; }
+    if (res_group.ok == 0) { ret res[usize, Fail].err{fail.internal("a shared run holds no entry")}; }
+    ret res_group;
+}
+
+# give the `n` entries of the run the entry `k` of the input `id` heads the
+# classes of the earlier run of its key, or new ones where none is
+fun given(o: *Object, id: Id[Input], k: usize, n: usize, key: *Sink, out: *Shared) err[Fail] {
+    if (k + n > table.count[Entry](?o.entries)) { ret err[Fail].err{fail.malformed("a shared run passes the entries of its object")}; }
+    val res_intern: res[Id[Name], Fail] = intern.intern(?out.keys, sink.data(key), sink.len(key));
+    if (sel res_intern.err) { ret err[Fail].err{res_intern.err}; }
+    val have: usize = vector.length[u32](?out.heads);
+    if (res_intern.ok.index::usize >= have) {
+        val err_grow: err[Fail] = vectors.grow[u32](?out.heads, res_intern.ok.index::usize + 1 - have);
+        if (sel err_grow.err) { ret err_grow; }
+    }
+    val head: *u32 = ?out.heads.data[res_intern.ok.index];
+    if (@head == 0) {
+        if (out.count::u64 + n::u64 > 0xFFFF_FFFE) { ret err[Fail].err{fail.overflow("a link holds more shared entries than a class reaches")}; }
+        @head     = out.count + 1;
+        out.count = out.count + n::u32;
+    }
+    val first: usize = out.firsts.data[id.index]::usize + k;
+    var j:     usize = 0;
+    for (j < n) {
+        out.classes.data[first + j] = @head + j::u32;
+        j                           = j + 1;
+    }
+    ret err[Fail].ok{};
+}
