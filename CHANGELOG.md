@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-10
+
+### Fixed
+
+- Identical code folding kept wasm functions of different types apart only by their bytes, so `safe` merged byte-identical functions of different types and the link refused the calls. A wasm function's type, by class rather than by index, is now part of what two candidates must match, so the same type at different indices still folds across objects and different types never do. `call_indirect` type references compare by class too. `Linking.sharing` now holds the type classes (`share.Sharing`), which no known consumer reads (#231).
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
