@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
+### Fixed
+
+- A riscv target's `isa` takes a ratified profile its catalog lists, such as `rva22u64` or `rva23u64`, where it was refused as not an ISA string the family's grammar reads. A family may list named levels (name, architecture, member extensions), the riscv family lists the eight ratified profiles, the calling convention derives from a profile's members as from the ISA string that spells them, and a profile of the other width is refused naming the profile's architecture (#816).
+
 ## [0.6.0] - 2026-12-09
 
 ### Added
