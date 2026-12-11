@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-11
+
+### Changed
+
+- The compiler range admits mach 8.
+
 ## [0.10.1] - 2026-12-11
 
 ### Added
