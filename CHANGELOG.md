@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-11
+
+### Changed
+
+- Dependencies move to their releases that admit mach 8: std 10.8.3, crypto 0.30.2, deflate 0.1.3, json 0.1.2, yaml 0.1.1 and zstd 0.1.1.
+
 ## [0.10.2] - 2026-12-11
 
 ### Changed
