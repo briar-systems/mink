@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.4] - 2026-12-11
+
+### Changed
+
+- mink requires mach 8 (`mach = "^8"`). Dependencies are pinned in `mach.toml` by `pin`, as mach 8 reads them, in place of gitlinks. The root and `gen/` pin std 10.8.3, yaml 0.1.1, deflate 0.1.3, zstd 0.1.1 and crypto 0.30.2, and `gen/` also pins json 0.1.2. mach 7 users keep 0.10.3, since 7.17 skips a release whose range excludes it (mach#5311).
+
 ## [0.10.3] - 2026-12-11
 
 ### Changed
