@@ -121,6 +121,7 @@ use mink.lower.InfoNames;
 use mink.lower.LineForm;
 use mink.lower.Lowering;
 use mink.lower.TlsOffset;
+use mink.lower.dwarf.offsets;
 use mink.lower.encode;
 use lower_lowered: mink.lower.lowered;
 use mink.lower.lowered.Lowered;
@@ -1419,6 +1420,128 @@ fun absolute_in(r: *Row, site: *Site, p: u64) res[i64, Fail] {
     ret res[i64, Fail].ok{a::i64};
 }
 
+# the __DWARF section each debugging section the offset walk names is, by
+# offsets.Debug, its name cut to the sixteen bytes a section name holds
+val DWARF_NAMES: [offsets.DEBUG_COUNT]str = [offsets.DEBUG_COUNT]str{
+    "__debug_abbrev", "__debug_info", "__debug_str", "__debug_line_str",
+    "__debug_line", "__debug_loc", "__debug_loclists", "__debug_ranges",
+    "__debug_rnglists", "__debug_str_offs", "__debug_addr", "__debug_macro",
+    "__debug_macinfo", "__debug_aranges", "__debug_pubnames", "__debug_pubtypes",
+    "__debug_names",
+};
+
+val DWARF_SEGMENT: str = "__DWARF";
+
+# the neutral section of the file's __DWARF section `d` names, none where the
+# file holds none
+fun dwarf_section(c: *Conv, d: offsets.Debug) opt[u32] {
+    val want: str   = DWARF_NAMES[d::usize];
+    var i:    usize = 0;
+    for (i < vector.length[SectionRef](?c.ords.refs)) {
+        val s: *model.Section = section_at(c, i);
+        i = i + 1;
+        if (s == nil || c.map.data[i - 1] == 0)                                         { cnt; }
+        if (!field_is(?s.segname[0], DWARF_SEGMENT) || !field_is(?s.sectname[0], want)) { cnt; }
+        ret opt[u32].some{c.map.data[i - 1] - 1};
+    }
+    ret opt[u32].none{};
+}
+
+# whether the sixteen byte name field `p` spells `want`, padded with NULs
+fun field_is(p: *u8, want: str) bool {
+    val n: usize = str_len(want);
+    var i: usize = 0;
+    for (i < NAME_SIZE) {
+        var b: u8 = 0;
+        if (i < n)     { b = want[i]; }
+        if (p[i] != b) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the bytes of the __DWARF section `d` names, for the offset walk
+fun dwarf_bytes(ctx: ptr, d: offsets.Debug) opt[Bytes] {
+    val c:       *Conv    = ctx::*Conv;
+    val opt_sec: opt[u32] = dwarf_section(c, d);
+    if (sel opt_sec.none) { ret opt[Bytes].none{}; }
+    val x: *object.Section = object.section_at(c.o, Id[object.Section]{index: opt_sec.some});
+    ret opt[Bytes].some{object.bytes(c.o, ?x.contents)};
+}
+
+# a field a relocation of the object already patches
+rec Patched {
+    section: u32;
+    offset:  u64;
+}
+
+fun order_patched(a: *Patched, b: *Patched) i64 {
+    if (a.section != b.section) {
+        if (a.section < b.section) { ret -1; }
+        ret 1;
+    }
+    if (a.offset < b.offset) { ret -1; }
+    if (a.offset > b.offset) { ret 1; }
+    ret 0;
+}
+
+# state each section offset one __DWARF section holds into another as a
+# relocation from the start of the section it names, so a link that
+# concatenates the sections moves it with what it names. Mach-O states no
+# relocation for these (ld64 never links DWARF), so they are found from the
+# bytes (offsets.walk). a field a relocation already patches is left as it
+# is, as mink's writer states a section offset by a difference from the
+# start of its output section, which reads back as one
+fun dwarf_offsets_in(c: *Conv) err[Fail] {
+    val opt_info: opt[u32] = dwarf_section(c, offsets.INFO);
+    if (sel opt_info.none) { ret err[Fail].ok{}; }
+    var found:     Vector[offsets.Offset] = vector.init[offsets.Offset](c.m.a);
+    var patched:   Vector[Patched]        = vector.init[Patched](c.m.a);
+    var src:       offsets.Source         = offsets.Source{ctx: c::ptr, bytes: dwarf_bytes};
+    var err_found: err[Fail]              = offsets.walk(c.m.a, ?src, c.m.shape.order, ?found);
+    if (!sel err_found.err) { err_found = patched_in(c, ?patched); }
+    if (!sel err_found.err) { err_found = dwarf_relocs(c, ?found, ?patched); }
+    err_found = fail.kept(err_found, vectors.dnit[offsets.Offset](?found));
+    ret fail.kept(err_found, vectors.dnit[Patched](?patched));
+}
+
+# the fields the object's relocations patch, in order
+fun patched_in(c: *Conv, out: *Vector[Patched]) err[Fail] {
+    var k: usize = 0;
+    for (k < table.count[object.Reloc](?c.o.relocs)) {
+        val r: *object.Reloc = table.at[object.Reloc](?c.o.relocs, table.nth[object.Reloc](k));
+        k = k + 1;
+        val err_pushed: err[Fail] = vectors.push[Patched](out, Patched{section: r.section.index, offset: r.offset});
+        if (sel err_pushed.err) { ret err_pushed; }
+    }
+    sort.sort_by[Patched](out.data, vector.length[Patched](out), order_patched);
+    ret err[Fail].ok{};
+}
+
+# add a section-relative relocation for each offset `found` names that no
+# relocation in `patched` already patches
+fun dwarf_relocs(c: *Conv, found: *Vector[offsets.Offset], patched: *Vector[Patched]) err[Fail] {
+    var i: usize = 0;
+    for (i < vector.length[offsets.Offset](found)) {
+        val f: *offsets.Offset = ?found.data[i];
+        i = i + 1;
+        val opt_in: opt[u32] = dwarf_section(c, f.in);
+        if (sel opt_in.none) { ret err[Fail].err{fail.internal("the offset walk read a section the object does not hold")}; }
+        var key: Patched             = Patched{section: opt_in.some, offset: f.at};
+        val pos: sort.SearchPosition = sort.binary_search_by[Patched](patched.data, vector.length[Patched](patched), ?key, order_patched);
+        if (sel pos.found) { cnt; }
+        val opt_into: opt[u32] = dwarf_section(c, f.into);
+        if (sel opt_into.none) { ret err[Fail].err{fail.at_offset(fail.about(fail.malformed("a debugging section names a section the object does not hold"), DWARF_NAMES[f.into::usize]), f.at)}; }
+        val res_stand_in: res[Id[object.Symbol], Fail] = stand_in(c, opt_into.some);
+        if (sel res_stand_in.err) { ret err[Fail].err{res_stand_in.err}; }
+        var kind: *reloc.Kind = ?reloc.SECREL32;
+        if (f.width == 8) { kind = ?reloc.SECREL64; }
+        val err_added: err[Fail] = add_converted(c, object.Reloc{section: Id[object.Section]{index: opt_in.some}, offset: f.at, kind: kind, target: Target.symbol{res_stand_in.ok}, addend: f.value:~i64});
+        if (sel err_added.err) { ret err_added; }
+    }
+    ret err[Fail].ok{};
+}
+
 # how the note's relocations order: by the section they patch, then by offset
 fun order_marked(a: *object.Reloc, b: *object.Reloc) i64 {
     if (a.section.index < b.section.index) { ret -1; }
@@ -1839,6 +1962,8 @@ fun convert(c: *Conv) err[Fail] {
     if (sel err_symbols_in.err) { ret err_symbols_in; }
     val err_relocs_in: err[Fail] = relocs_in(c);
     if (sel err_relocs_in.err) { ret err_relocs_in; }
+    val err_dwarf_in: err[Fail] = dwarf_offsets_in(c);
+    if (sel err_dwarf_in.err) { ret err_dwarf_in; }
     val err_significance_in: err[Fail] = significance_in(c);
     if (sel err_significance_in.err) { ret err_significance_in; }
     val err_frames_in: err[Fail] = frames_in(c);
