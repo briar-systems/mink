@@ -9,6 +9,21 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-10
+
+### Added
+
+- Relocatable output (`-k object`) on ELF, COFF and Mach-O. The link runs through collection and writes one neutral object through the output format's `from_neutral`, so every format with `from_neutral` builds relocatable output. Sections merge by output section, relocations and symbols carry through, COMDAT groups survive with their losing copies and FDEs dropped, and local facts are remapped. A relocation of a kept section into a discarded one is refused outside debug information, and inside it the field gets its section's tombstone. Options that act on an image, such as gc, are refused for `-k object` (#231).
+
+### Changed
+
+- Breaking: `Linking.writer` is `Linking.writers`, a list of writers each stating the output kinds it builds. `write` picks the one that builds the kind, and gen checks that a format's writers build disjoint kinds (#231).
+
+### Fixed
+
+- A GNU dlltool import library links: a COFF section definition whose length is short of its raw size keeps that length as a fact, `.idata$` sections order by archive member, and the descriptors such members carry join the image's import directory (#834).
+- An x86 absolute 8 or 16 bit relocation (R_X86_64_8, R_X86_64_16, R_386_8, R_386_16) wrote its value modulo the field. A value that fits the field neither signed nor unsigned is now refused, naming the relocation and the value, with a note naming the symbol (briar-systems/mach#5277).
+
 ## [0.9.0] - 2026-12-10
 
 ### Added
