@@ -9,6 +9,19 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-11
+
+### Added
+
+- `literal.spelled` says whether a name is the one a split spells for a literal's bytes, so a disassembler can restate a literal section by its directive (#844).
+
+### Fixed
+
+- The Mach-O reader walks DWARF 2 to 5 and states each cross-section offset as a section-offset relocation, so a link of several darwin debug objects writes valid DWARF. The `__apple_*` accelerator tables are left out of the link. A section whose walk cannot finish is marked unstated and refused only where layout moves what its offsets may name (#838).
+- A Mach-O section offset is written anchored at its section's start symbol plus an addend, and read back as a section offset. A relocatable link no longer writes 0 for every unit after the first, and its output links again (#847).
+- The constant-time note's ranges, copies and relocations are written in one canonical order on every format, so equal inputs give equal bytes (#843).
+- The foreign-architecture refusal names the link's architecture and the offending input, not a second input as witness (#835).
+
 ## [0.10.0] - 2026-12-10
 
 ### Added
