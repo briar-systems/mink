@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.5] - 2026-12-11
+
+### Added
+
+- `catalog.target.accepted` lists a target's instruction set: the floor of the host the narrowing selects first, marked default, then the grammar's base and the family's levels for the architecture, the same list a refusal of the instruction set states (#857).
+
 ## [0.10.4] - 2026-12-11
 
 ### Changed
