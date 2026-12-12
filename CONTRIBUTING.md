@@ -23,7 +23,7 @@ curl -fsSL "https://raw.githubusercontent.com/briar-systems/mach/main/dist/insta
 ../mach-bin/mach build .
 ```
 
-The library artifact is `mink-lib`, whose entry is `src/lib/mink.mach`, and the
+The library artifact is `libmink`, whose entry is `src/lib/mink.mach`, and the
 program artifact is `mink`, whose entry is `src/bin/mink.mach`. A default Linux
 x86_64 build writes `out/linux-x86_64/debug/bin/mink`.
 
@@ -35,7 +35,7 @@ each is the committed gitlink under `dep/`. There is no lock file.
 ## Checking and formatting
 
 ```bash
-mach check . -a mink-lib -a mink
+mach check . -a libmink -a mink
 mach fmt --check .
 ```
 
