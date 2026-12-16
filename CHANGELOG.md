@@ -9,6 +9,14 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.6] - 2026-12-16
+
+### Changed
+
+- A placed section looks up its archive member and file name only when the layout rules order it by file, so a link with no file-sorted output sections does no per-section source lookup. Layout ordering lives in its own module (#863).
+- The static library's release archive is named after its artifact key, `libmink-<v>-<target>` beside the executable's `mink-<v>-<target>`. The key `mink-lib` becomes `libmink`, and output paths are unchanged (#860).
+- mink takes mach-json 0.2.0 (#862).
+
 ## [0.10.5] - 2026-12-11
 
 ### Added
