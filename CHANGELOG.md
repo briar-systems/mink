@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.7] - 2026-12-17
+
+### Fixed
+
+- A Mach-O image with no code, such as a dylib holding only debug info, opens with a `__TEXT` segment holding its headers, as code signing requires. The layout rules name the segment a format's headers belong in, and ELF, COFF and wasm lay out as before (#866).
+
 ## [0.10.6] - 2026-12-16
 
 ### Changed
