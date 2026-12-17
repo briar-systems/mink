@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.8] - 2026-12-17
+
+### Fixed
+
+- A Mach-O dylib with no sections, such as a library that exports nothing, is linked. A name the link defines states what its value is relative to: nothing, an output section, or the headers. `__mh_dylib_header` and `__mh_execute_header` are relative to the headers at the start of `__TEXT`. `__mh_dylib_header` is left out of the symbol table, as lld does, since a symbol entry must name a section (#868).
+
 ## [0.10.7] - 2026-12-17
 
 ### Fixed
