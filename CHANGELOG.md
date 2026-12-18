@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.9] - 2026-12-18
+
+### Fixed
+
+- riscv: a call relaxed to `c.jal`, `c.j` or `jal` was kept on every later pass without checking its reach again. Bytes removed elsewhere can grow alignment padding, so a call taken at 2,046 bytes could end up out of range at 2,048 and fail to link. Each relaxed form is now checked again on every pass. One that no longer reaches is refused for that relocation and falls back to the next form that fits (#871).
+
 ## [0.10.8] - 2026-12-17
 
 ### Fixed
