@@ -594,6 +594,10 @@ pub rec Context {
     claimed:   Interner;
     providers: Vector[u32];
     pulled:    Vector[u64];
+
+    # the default libraries an object names that the link does not search for
+    unsearched:     Vector[View];
+    unsearched_all: bool;
 }
 
 # the rank of a definition: a shared library's lowest, then a weak
@@ -670,6 +674,8 @@ fun context(in: *In, out: *Resolved) Context {
         claimed:   intern.init(a),
         providers: vector.init[u32](a),
         pulled:    vector.init[u64](a),
+
+        unsearched: vector.init[View](a),
     };
 }
 
@@ -1093,8 +1099,8 @@ pub fun lent_of(r: *Resolved, id: Id[Input]) Lending {
     ret r.lending.data[id.index::usize];
 }
 
-# the phase's passes in order: load, choose groups, bind, compare unloaded
-# copies and finish
+# the phase's passes in order: load, choose groups, bind, apply and check the
+# linker options, compare unloaded copies and finish
 fun resolve(c: *Context) err[Fail] {
     val err_load: err[Fail] = load(c);
     if (sel err_load.err) { ret err_load; }
@@ -1102,6 +1108,9 @@ fun resolve(c: *Context) err[Fail] {
     if (sel err_choose_groups.err) { ret err_choose_groups; }
     val err_bind: err[Fail] = bind(c);
     if (sel err_bind.err) { ret err_bind; }
+    # after bind, which merges the commons the options align
+    val err_ruled: err[Fail] = ruled(c);
+    if (sel err_ruled.err) { ret err_ruled; }
     val err_unloaded: err[Fail] = unloaded_copies(c);
     if (sel err_unloaded.err) { ret err_unloaded; }
     ret finish(c);
@@ -1132,6 +1141,7 @@ fun context_dnit(c: *Context) err[Fail] {
     err_first = fail.kept(err_first, vectors.dnit[u32](?c.walked));
     err_first = fail.kept(err_first, intern.dnit(?c.claimed));
     err_first = fail.kept(err_first, vectors.dnit[u64](?c.pulled));
+    err_first = fail.kept(err_first, vectors.dnit[View](?c.unsearched));
     ret fail.kept(err_first, vectors.dnit[u32](?c.providers));
 }
 
@@ -1172,6 +1182,17 @@ fun load(c: *Context) err[Fail] {
     val revisit: bool  = (c.in.search & REVISIT) != 0;
     val given:   usize = input.count(c.in.inputs);
     var i:       usize = 0;
+
+    # every given object's exclusions hold before any library directive is read
+    for (i < given) {
+        val o: *Object = input.object_of(c.in.inputs, table.nth[Input](i));
+        if (o != nil) {
+            val err_unsearched: err[Fail] = unsearches(c, o);
+            if (sel err_unsearched.err) { ret err_unsearched; }
+        }
+        i = i + 1;
+    }
+    i = 0;
     for (i < given) {
         val err_entered: err[Fail] = entered(c, table.nth[Input](i));
         if (sel err_entered.err) { ret err_entered; }
@@ -1246,6 +1267,8 @@ fun note(c: *Context, id: Id[Input]) err[Fail] {
     if (sel err_included.err) { ret err[Fail].err{fail.in_file(err_included.err, name)}; }
     val err_delays: err[Fail] = delays_directed(c, o);
     if (sel err_delays.err) { ret err[Fail].err{fail.in_file(err_delays.err, name)}; }
+    val err_unsearched: err[Fail] = unsearches(c, o);
+    if (sel err_unsearched.err) { ret err[Fail].err{fail.in_file(err_unsearched.err, name)}; }
     ret claimed(c, id);
 }
 
@@ -1296,6 +1319,208 @@ fun delays_directed(c: *Context, o: *Object) err[Fail] {
         if (sel err_delay.err) { ret err[Fail].err{fail.in_indexed(err_delay.err, "directive", (k - 1)::u64)}; }
     }
     ret err[Fail].ok{};
+}
+
+# the byte `c` in lower case
+fun folded_byte(c: u8) u8 {
+    if (c >= 'A' && c <= 'Z') { ret c + ('a' - 'A'); }
+    ret c;
+}
+
+# the library name `v` without a trailing `.lib` in any case
+fun library_stem(v: View) View {
+    val ext: str   = ".lib";
+    val n:   usize = v.len;
+    if (n <= 4) { ret v; }
+    var i: usize = 0;
+    for (i < 4) {
+        if (folded_byte(v.data[n - 4 + i]) != ext[i]) { ret v; }
+        i = i + 1;
+    }
+    ret View{data: v.data, len: n - 4};
+}
+
+# whether `x` and `y` name one library as a PE linker reads names, ignoring
+# case and a `.lib` extension
+fun same_library(x: View, y: View) bool {
+    val a: View = library_stem(x);
+    val b: View = library_stem(y);
+    if (a.len != b.len) { ret false; }
+    var i: usize = 0;
+    for (i < a.len) {
+        if (folded_byte(a.data[i]) != folded_byte(b.data[i])) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# note each default library the directives of `o` leave unsearched
+fun unsearches(c: *Context, o: *Object) err[Fail] {
+    var k: usize = 0;
+    for (k < table.count[Directive](?o.directives)) {
+        val d: *Directive = table.at[Directive](?o.directives, table.nth[Directive](k));
+        k = k + 1;
+        if (d.kind != ?directive.UNSEARCHED) { cnt; }
+        val name: View = object.name_of(o, d.text);
+        if (name.len == 0) {
+            c.unsearched_all = true;
+            cnt;
+        }
+        val err_pushed: err[Fail] = vectors.push[View](?c.unsearched, name);
+        if (sel err_pushed.err) { ret err_pushed; }
+    }
+    ret err[Fail].ok{};
+}
+
+# whether a default library of the name `name` is left unsearched
+fun excluded(c: *Context, name: View) bool {
+    if (c.unsearched_all) { ret true; }
+    var i: usize = 0;
+    for (i < vector.length[View](?c.unsearched)) {
+        if (same_library(c.unsearched.data[i], name)) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# apply and check the linker options the linked objects state: the alignment
+# of a common block, the libraries they disallow, the keys they must state
+# alike, and an option the link has no rule for, which is refused by name
+fun ruled(c: *Context) err[Fail] {
+    var stated:    Vector[Stating] = vector.init[Stating](c.in.inputs.a);
+    var err_ruled: err[Fail]       = err[Fail].ok{};
+    var i:         usize           = 0;
+    for (i < input.count(c.in.inputs) && !sel err_ruled.err) {
+        val id: Id[Input] = table.nth[Input](i);
+        i = i + 1;
+        if (library(c.out, id)) { cnt; }
+        val o: *Object = input.object_of(c.in.inputs, id);
+        if (o == nil) { cnt; }
+        err_ruled = object_ruled(c, id, o, ?stated);
+    }
+    ret fail.kept(err_ruled, vectors.dnit[Stating](?stated));
+}
+
+# a mismatch check an object states
+# ---
+# key:   the key
+# value: the value it states for the key
+# input: the object
+rec Stating {
+    key:   View;
+    value: View;
+    input: Id[Input];
+}
+
+fun object_ruled(c: *Context, id: Id[Input], o: *Object, stated: *Vector[Stating]) err[Fail] {
+    val file: str   = input.at(c.in.inputs, id).name;
+    var k:    usize = 0;
+    for (k < table.count[Directive](?o.directives)) {
+        val d: *Directive = table.at[Directive](?o.directives, table.nth[Directive](k));
+        k = k + 1;
+        var err_one: err[Fail] = err[Fail].ok{};
+        if (d.kind == ?directive.OPTION) {
+            err_one = fail.kept(err[Fail].err{fail.unsupported("the link has no rule for a linker option")}, diag.note_named(Location{file: file}, object.name_of(o, d.text), "the linker option {} has no rule", c.in.notes));
+        }
+        or (d.kind == ?directive.ALIGNED)   { err_one = aligned(c, o, d); }
+        or (d.kind == ?directive.FORBIDDEN) { err_one = forbidden(c, file, object.name_of(o, d.text)); }
+        or (d.kind == ?directive.MATCHED)   { err_one = matched(c, id, object.name_of(o, d.text), stated); }
+        if (sel err_one.err)                { ret err[Fail].err{fail.in_file(fail.in_indexed(err_one.err, "directive", (k - 1)::u64), file)}; }
+    }
+    ret err[Fail].ok{};
+}
+
+# raise the alignment of the common block the directive `d` of `o` is about to
+# the power of two it states, leaving a name that is no common block as it is
+fun aligned(c: *Context, o: *Object, d: *Directive) err[Fail] {
+    val opt_about: opt[Id[Name]] = d.symbol;
+    if (sel opt_about.none) { ret err[Fail].err{fail.malformed("a common alignment directive is about no name")}; }
+    val res_name: res[Id[Name], Fail] = directive_name(c, o, opt_about.some);
+    if (sel res_name.err)                                          { ret err[Fail].err{res_name.err}; }
+    if (res_name.ok.index::usize >= vector.length[Slot](?c.slots)) { ret err[Fail].ok{}; }
+    val s: *Slot = slot_at(c, res_name.ok);
+    if (!s.has || s.rank != COMMON) { ret err[Fail].ok{}; }
+
+    # the text is the exponent, which the reader bounds
+    val text:     View  = object.name_of(o, d.text);
+    var exponent: u64   = 0;
+    var i:        usize = 0;
+    for (i < text.len) {
+        exponent = exponent * 10 + (text.data[i] - '0')::u64;
+        i        = i + 1;
+    }
+    val align: u64 = 1 << exponent;
+    if (s.align < align) { s.align = align; }
+    ret err[Fail].ok{};
+}
+
+# the file name of the path `path`, past its last separator
+fun base_name(path: str) View {
+    val n:     usize = str_len(path);
+    var start: usize = 0;
+    var i:     usize = 0;
+    for (i < n) {
+        if (path[i] == '/' || path[i] == '\\') { start = i + 1; }
+        i = i + 1;
+    }
+    ret View{data: ?(path::*u8)[start], len: n - start};
+}
+
+# refuse the link when an input or a library directive takes the library
+# `name`, which the object `file` disallows
+fun forbidden(c: *Context, file: str, name: View) err[Fail] {
+    var taken: bool  = false;
+    var i:     usize = 0;
+    for (i < input.count(c.in.inputs) && !taken) {
+        val id: Id[Input] = table.nth[Input](i);
+        i     = i + 1;
+        taken = same_library(base_name(input.at(c.in.inputs, id).name), name);
+        val o: *Object = input.object_of(c.in.inputs, id);
+        if (o == nil) { cnt; }
+        var k: usize = 0;
+        for (k < table.count[Directive](?o.directives)) {
+            val d: *Directive = table.at[Directive](?o.directives, table.nth[Directive](k));
+            k = k + 1;
+            if (d.kind != ?directive.LIBRARY) { cnt; }
+            val named: View = object.name_of(o, d.text);
+            if (same_library(named, name) && !excluded(c, named)) { taken = true; }
+        }
+    }
+    if (!taken) { ret err[Fail].ok{}; }
+    ret fail.kept(err[Fail].err{fail.unsupported("an object disallows a library the link takes")}, diag.note_named(Location{file: file}, name, "{} is disallowed here and the link takes it", c.in.notes));
+}
+
+# refuse the value of the mismatch check `text`, `key=value`, of the object
+# `id` unlike one another object states for its key
+fun matched(c: *Context, id: Id[Input], text: View, stated: *Vector[Stating]) err[Fail] {
+    var eq: usize = 0;
+    for (eq < text.len && text.data[eq] != '=') {
+        eq = eq + 1;
+    }
+    if (eq == text.len) { ret err[Fail].err{fail.malformed("a mismatch check is not of the form key=value")}; }
+    val key:   View  = View{data: text.data, len: eq};
+    val value: View  = View{data: ?text.data[eq + 1], len: text.len - eq - 1};
+    var i:     usize = 0;
+    for (i < vector.length[Stating](stated)) {
+        val s: Stating = stated.data[i];
+        i = i + 1;
+        if (!same_view(s.key, key))    { cnt; }
+        if (same_view(s.value, value)) { ret err[Fail].ok{}; }
+        val err_first:  err[Fail] = diag.note_quoting(Location{file: input.at(c.in.inputs, s.input).name}, opt[View].some{key}, "{at} states {} as", s.value, c.in.notes);
+        val err_second: err[Fail] = diag.note_quoting(Location{file: input.at(c.in.inputs, id).name}, opt[View].some{key}, "{at} states {} as", value, c.in.notes);
+        ret fail.kept(err[Fail].err{fail.malformed("two objects state different values of a mismatch check")}, fail.kept(err_first, err_second));
+    }
+    ret vectors.push[Stating](stated, Stating{key: key, value: value, input: id});
+}
+
+fun same_view(x: View, y: View) bool {
+    if (x.len != y.len) { ret false; }
+    var i: usize = 0;
+    for (i < x.len) {
+        if (x.data[i] != y.data[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
 }
 
 # the format's delaying, refused where its images load no library on the
@@ -1482,7 +1707,8 @@ fun libraries_directed(c: *Context, o: *Object, found: *Vector[Source]) err[Fail
     for (k < table.count[Directive](?o.directives)) {
         val d: *Directive = table.at[Directive](?o.directives, table.nth[Directive](k));
         k = k + 1;
-        if (d.kind != ?directive.LIBRARY && d.kind != ?directive.FRAMEWORK) { cnt; }
+        if (d.kind != ?directive.LIBRARY && d.kind != ?directive.FRAMEWORK)         { cnt; }
+        if (d.kind == ?directive.LIBRARY && excluded(c, object.name_of(o, d.text))) { cnt; }
         val opt_finder: opt[*Claimant] = c.in.claimant;
         if (sel opt_finder.none) { ret err[Fail].err{fail.in_indexed(fail.unsupported("the link finds nothing a library directive names"), "directive", (k - 1)::u64)}; }
         var w:         Directed  = Directed{framework: d.kind == ?directive.FRAMEWORK, name: object.name_of(o, d.text)};
