@@ -349,7 +349,7 @@ The startup code copies `__run_stop_.data - __run_start_.data` bytes from
 
 ## Building
 
-mink is built with the [Mach compiler](https://github.com/briar-systems/mach) built from the commit `MACH_REF` names in `.github/workflows/ci.yml`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
+mink is built with the newest released [Mach compiler](https://github.com/briar-systems/mach) that the `mach` range in `mach.toml` allows, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
 ```bash
 git clone https://github.com/briar-systems/mink.git
