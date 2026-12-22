@@ -157,7 +157,11 @@ definition. Each format lowers the intent its own way:
   forwarder forms the neutral directive can state. It exports nothing on its
   own, so a MinGW object's `-exclude-symbols:` list, which leaves symbols out
   of a DLL that exports every definition, is read and holds with nothing to
-  do.
+  do. The other linker options of a `.drectve` section are applied
+  (`/NODEFAULTLIB`, `-aligncomm`), checked (`/FAILIFMISMATCH`,
+  `/DISALLOWLIB`) or ignored with a warning (`/MERGE`, `/MANIFESTDEPENDENCY`,
+  `/GUARDSYM`, `/THROWINGNEW`, `/EDITANDCONTINUE`), and any other is refused
+  by name.
 - **wasm** exports the symbols the directives name by the names they state. A
   data symbol is exported as an immutable global holding its address.
 
