@@ -559,6 +559,33 @@ rec Extent {
     to:    Id[Place];
 }
 
+# a list linked through its members, each end a member's index plus one, zero
+# for an empty list
+rec List {
+    head: u32;
+    tail: u32;
+}
+
+# a site of the tree of a function's inlined code
+# ---
+# inner: the sites inlined directly within it, in the order their runs are met
+# runs:  the entries of `chained` for the runs whose chain holds it, in order
+# next:  the next site inlined where it is, plus one
+rec Nest {
+    inner: List;
+    runs:  List;
+    next:  u32;
+}
+
+# one run a site lies over and the site's next
+# ---
+# run:  the run's index in the inlined table
+# next: the next entry of the same site, plus one
+rec Chained {
+    run:  u32;
+    next: u32;
+}
+
 # what one encoding shares
 # ---
 # o:           the object
@@ -634,6 +661,9 @@ rec Extent {
 # touched:     the names `origins` holds an offset for
 # stamps:      per site, the scope it was last seen in
 # scope:       the last scope given out
+# nests:       per site of the function being written, its place in the tree
+#              of its inlined code, stale where its stamp is not the scope
+# chained:     the runs each site of that tree lies over, linked
 # unit_base:   per section, its first unit, and past the last section the
 #              count of units
 # unit_sec:    per unit, the section its atom lies in
@@ -703,6 +733,8 @@ rec Ctx {
     touched:     Vector[u32];
     stamps:      Vector[u32];
     scope:       u32;
+    nests:       Vector[Nest];
+    chained:     Vector[Chained];
     unit_base:   Vector[u32];
     unit_sec:    Vector[u32];
     unit_start:  Vector[u64];
@@ -778,6 +810,8 @@ pub fun encode(o: *Object, set: *Lookup, row: *DwarfInfo, lines: bool, address: 
         touched:    vector.init[u32](a),
         stamps:     vector.init[u32](a),
         scope:      0,
+        nests:      vector.init[Nest](a),
+        chained:    vector.init[Chained](a),
         unit_base:  vector.init[u32](a),
         unit_sec:   vector.init[u32](a),
         unit_start: vector.init[u64](a),
@@ -826,6 +860,8 @@ fun released(c: *Ctx) err[Fail] {
     err_release = fail.kept(err_release, vectors.dnit[u32](?c.origins));
     err_release = fail.kept(err_release, vectors.dnit[u32](?c.touched));
     err_release = fail.kept(err_release, vectors.dnit[u32](?c.stamps));
+    err_release = fail.kept(err_release, vectors.dnit[Nest](?c.nests));
+    err_release = fail.kept(err_release, vectors.dnit[Chained](?c.chained));
     err_release = fail.kept(err_release, vectors.dnit[u32](?c.unit_base));
     err_release = fail.kept(err_release, vectors.dnit[u32](?c.unit_sec));
     err_release = fail.kept(err_release, vectors.dnit[u64](?c.unit_start));
@@ -897,6 +933,7 @@ fun written(c: *Ctx) err[Fail] {
     err_grow = fail.kept(err_grow, vectors.grow[u64](?c.sigs, table.count[debug.Type](?c.d.types)));
     err_grow = fail.kept(err_grow, vectors.grow[u32](?c.type_at, table.count[debug.Type](?c.d.types)));
     err_grow = fail.kept(err_grow, vectors.grow[u32](?c.stamps, table.count[debug.Site](?c.d.sites)));
+    err_grow = fail.kept(err_grow, vectors.grow[Nest](?c.nests, table.count[debug.Site](?c.d.sites)));
     if (sel err_grow.err) { ret err_grow; }
     val err_atoms: err[Fail] = atoms(c);
     if (sel err_atoms.err) { ret err_atoms; }
@@ -2313,21 +2350,14 @@ fun subprogram(c: *Ctx, p: *Subprogram) err[Fail] {
         if (sel err_variable.err) { ret err[Fail].err{fail.in_indexed(err_variable.err, "debug variable", (p.variables.first + i)::u64)}; }
         i = i + 1;
     }
-    val scope: u32 = fresh(c);
-    i = 0;
-    for (i < p.inlined.count) {
-        val r:        *Inlined                       = table.at[Inlined](?c.d.inlined, table.nth[Inlined](p.inlined.first + i));
-        val res_root: res[opt[Id[debug.Site]], Fail] = child_of(c, r.site, opt[Id[debug.Site]].none{});
-        if (sel res_root.err) { ret err[Fail].err{res_root.err}; }
-        val opt_found: opt[Id[debug.Site]] = res_root.ok;
-        if (sel opt_found.some) {
-            if (c.stamps.data[opt_found.some.index::usize] != scope) {
-                c.stamps.data[opt_found.some.index::usize] = scope;
-                val err_nested: err[Fail] = inlined(c, p, ?f, opt_found.some);
-                if (sel err_nested.err) { ret err_nested; }
-            }
-        }
-        i = i + 1;
+    var roots:     List      = List{};
+    val err_nests: err[Fail] = site_tree(c, p, ?roots);
+    if (sel err_nests.err) { ret err_nests; }
+    var at: u32 = roots.head;
+    for (at != 0) {
+        val err_nested: err[Fail] = inlined(c, ?f, table.nth[debug.Site]((at - 1)::usize));
+        if (sel err_nested.err) { ret err_nested; }
+        at = c.nests.data[at - 1].next;
     }
     ret end_children(c);
 }
@@ -2338,69 +2368,88 @@ fun fresh(c: *Ctx) u32 {
     ret c.scope;
 }
 
-# whether the site `s` lies on the chain from `inner` out
-fun within(c: *Ctx, inner: Id[debug.Site], s: Id[debug.Site]) res[bool, Fail] {
-    val bound: usize          = table.count[debug.Site](?c.d.sites);
-    var here:  Id[debug.Site] = inner;
-    var depth: usize          = 0;
-    for {
-        if (depth > bound)         { ret res[bool, Fail].err{looping()}; }
-        if (here.index == s.index) { ret res[bool, Fail].ok{true}; }
-        val res_site_at: res[*debug.Site, Fail] = site_at(c, here);
-        if (sel res_site_at.err) { ret res[bool, Fail].err{res_site_at.err}; }
-        val opt_parent: opt[Id[debug.Site]] = res_site_at.ok.parent;
-        if (sel opt_parent.none) { ret res[bool, Fail].ok{false}; }
-        here  = opt_parent.some;
-        depth = depth + 1;
+# build the tree of the code inlined in the function `p`: each site on the
+# chain of a run once, under the site it is inlined in or in `roots`, with the
+# runs below it in the order of the table
+fun site_tree(c: *Ctx, p: *Subprogram, roots: *List) err[Fail] {
+    val scope: u32   = fresh(c);
+    val bound: usize = table.count[debug.Site](?c.d.sites);
+    vector.truncate[Chained](?c.chained, 0);
+
+    var i: usize = 0;
+    for (i < p.inlined.count) {
+        val run:   usize          = p.inlined.first + i;
+        var at:    Id[debug.Site] = table.at[Inlined](?c.d.inlined, table.nth[Inlined](run)).site;
+        var below: u32            = 0;
+        var depth: usize          = 0;
+        for {
+            if (depth > bound) { ret err[Fail].err{looping()}; }
+            val res_site_at: res[*debug.Site, Fail] = site_at(c, at);
+            if (sel res_site_at.err) { ret err[Fail].err{res_site_at.err}; }
+            val here:  u32   = at.index + 1;
+            val met:   bool  = c.stamps.data[at.index::usize] == scope;
+            val nest:  *Nest = ?c.nests.data[at.index::usize];
+            if (!met) {
+                c.stamps.data[at.index::usize] = scope;
+                @nest                          = Nest{};
+            }
+
+            val err_held: err[Fail] = chain_run(c, nest, run::u32);
+            if (sel err_held.err) { ret err_held; }
+
+            # the site below was first met on this walk, so it joins here
+            if (below != 0) { adopt(c, ?nest.inner, below); }
+            below = 0;
+            if (!met) { below = here; }
+
+            val opt_parent: opt[Id[debug.Site]] = res_site_at.ok.parent;
+            if (sel opt_parent.none) {
+                if (below != 0) { adopt(c, roots, below); }
+                brk;
+            }
+            at    = opt_parent.some;
+            depth = depth + 1;
+        }
+        i = i + 1;
     }
-    ret res[bool, Fail].ok{false};
+    ret err[Fail].ok{};
 }
 
-# the site on the chain from `inner` out whose parent is `parent`, the
-# outermost site for a parent of none, and none for a chain `parent` is not on
-fun child_of(c: *Ctx, inner: Id[debug.Site], parent: opt[Id[debug.Site]]) res[opt[Id[debug.Site]], Fail] {
-    val bound: usize          = table.count[debug.Site](?c.d.sites);
-    var at:    Id[debug.Site] = inner;
-    var depth: usize          = 0;
-    for {
-        if (depth > bound) { ret res[opt[Id[debug.Site]], Fail].err{looping()}; }
-        val res_site_at: res[*debug.Site, Fail] = site_at(c, at);
-        if (sel res_site_at.err) { ret res[opt[Id[debug.Site]], Fail].err{res_site_at.err}; }
-        val opt_parent: opt[Id[debug.Site]] = res_site_at.ok.parent;
-        if (sel parent.none) {
-            if (sel opt_parent.none) { ret res[opt[Id[debug.Site]], Fail].ok{opt[Id[debug.Site]].some{at}}; }
-        }
-        or {
-            if (sel opt_parent.some) {
-                if (opt_parent.some.index == parent.some.index) { ret res[opt[Id[debug.Site]], Fail].ok{opt[Id[debug.Site]].some{at}}; }
-            }
-        }
-        if (sel opt_parent.none) { ret res[opt[Id[debug.Site]], Fail].ok{opt[Id[debug.Site]].none{}}; }
-        at    = opt_parent.some;
-        depth = depth + 1;
-    }
-    ret res[opt[Id[debug.Site]], Fail].ok{opt[Id[debug.Site]].none{}};
+# append the site `member`, its index plus one, to the sites of `list`
+fun adopt(c: *Ctx, list: *List, member: u32) {
+    if (list.tail == 0) { list.head = member; }
+    or                  { c.nests.data[list.tail - 1].next = member; }
+    list.tail = member;
+}
+
+# append the run `run` to those the site of `nest` lies over
+fun chain_run(c: *Ctx, nest: *Nest, run: u32) err[Fail] {
+    val err_pushed: err[Fail] = vectors.push[Chained](?c.chained, Chained{run: run});
+    if (sel err_pushed.err) { ret err[Fail].err{err_pushed.err}; }
+    val member: u32 = vector.length[Chained](?c.chained)::u32;
+    if (nest.runs.tail == 0) { nest.runs.head = member; }
+    or                       { c.chained.data[nest.runs.tail - 1].next = member; }
+    nest.runs.tail = member;
+    ret err[Fail].ok{};
 }
 
 # the inlined subroutine of a site and the sites inlined within it, nested,
-# in the function `p` over the code `f`
-fun inlined(c: *Ctx, p: *Subprogram, f: *Code, s: Id[debug.Site]) err[Fail] {
+# over the code `f` of the function whose site tree holds it
+fun inlined(c: *Ctx, f: *Code, s: Id[debug.Site]) err[Fail] {
     val res_site_at: res[*debug.Site, Fail] = site_at(c, s);
     if (sel res_site_at.err) { ret err[Fail].err{res_site_at.err}; }
     val site:      debug.Site = @res_site_at.ok;
     val err_begun: err[Fail]  = lists_begun(c, ?c.rngs_slot, ?c.rngs);
     if (sel err_begun.err) { ret err_begun; }
     val begun: usize = sink.len(?c.rngs);
-    var i:     usize = 0;
-    for (i < p.inlined.count) {
-        val r:          *Inlined        = table.at[Inlined](?c.d.inlined, table.nth[Inlined](p.inlined.first + i));
-        val res_within: res[bool, Fail] = within(c, r.site, s);
-        if (sel res_within.err) { ret err[Fail].err{res_within.err}; }
-        if (res_within.ok) {
-            val err_range_entry: err[Fail] = range_entry(c, f, r.start, r.end);
-            if (sel err_range_entry.err) { ret err_range_entry; }
-        }
-        i = i + 1;
+    val nest:  Nest  = c.nests.data[s.index::usize];
+    var k:     u32   = nest.runs.head;
+    for (k != 0) {
+        val held: Chained  = c.chained.data[k - 1];
+        val r:    *Inlined = table.at[Inlined](?c.d.inlined, table.nth[Inlined](held.run::usize));
+        val err_range_entry: err[Fail] = range_entry(c, f, r.start, r.end);
+        if (sel err_range_entry.err) { ret err_range_entry; }
+        k = held.next;
     }
     val err_ended: err[Fail] = sink.u8(?c.rngs, RLE_END);
     if (sel err_ended.err) { ret err_ended; }
@@ -2420,21 +2469,11 @@ fun inlined(c: *Ctx, p: *Subprogram, f: *Code, s: Id[debug.Site]) err[Fail] {
         err_code = fail.kept(err_code, list_ref(c, c.rngs_slot, begun));
     }
     if (sel err_code.err) { ret err_code; }
-    val scope: u32 = fresh(c);
-    i = 0;
-    for (i < p.inlined.count) {
-        val r:         *Inlined                       = table.at[Inlined](?c.d.inlined, table.nth[Inlined](p.inlined.first + i));
-        val res_child: res[opt[Id[debug.Site]], Fail] = child_of(c, r.site, opt[Id[debug.Site]].some{s});
-        if (sel res_child.err) { ret err[Fail].err{res_child.err}; }
-        val opt_found: opt[Id[debug.Site]] = res_child.ok;
-        if (sel opt_found.some) {
-            if (c.stamps.data[opt_found.some.index::usize] != scope) {
-                c.stamps.data[opt_found.some.index::usize] = scope;
-                val err_nested: err[Fail] = inlined(c, p, f, opt_found.some);
-                if (sel err_nested.err) { ret err_nested; }
-            }
-        }
-        i = i + 1;
+    var at: u32 = nest.inner.head;
+    for (at != 0) {
+        val err_nested: err[Fail] = inlined(c, f, table.nth[debug.Site]((at - 1)::usize));
+        if (sel err_nested.err) { ret err_nested; }
+        at = c.nests.data[at - 1].next;
     }
     ret end_children(c);
 }
