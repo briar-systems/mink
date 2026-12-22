@@ -1,0 +1,501 @@
+# the thread-local data of a PE image: its TLS directory, index cell and
+# callback array
+#
+# the image's thread-local template is .tls, which collects the .tls$ input
+# sections in name order, zero-fill ones behind the initialized ones of an
+# equal group, and code reaches a variable through the index the loader writes
+# in _tls_index and the variable's offset in .tls. the TLS directory names the
+# template's start and the end of its initialized bytes, the index cell, the
+# callback array and the zero fill, the bytes past that end, and its
+# characteristics state the template's alignment. a CRT supplies the directory
+# as _tls_used, with _tls_index beside it and the callbacks between its
+# .CRT$XLA and .CRT$XLZ bounds, and the image's TLS directory names that
+# definition. a link that holds thread-local data and whose inputs define no
+# _tls_used supplies them itself: the image reserves the directory in .rdata
+# and the index cell in .data, which its directory names, _tls_index is a bound
+# symbol in that cell, and the link makes the .CRT$XLA and .CRT$XLZ bounds,
+# each a null pointer, so callbacks in .CRT$XL sections between them form a
+# closed array, and a callback section that is not read-only data, as they are,
+# would lie outside them and is refused. the loader reaches a callback only
+# through that array, so collection keeps every callback section, as it keeps
+# the tables of functions the loader runs. whether the image holds thread-local
+# data is what collection kept, and kept code that names _tls_index in an image
+# that holds none is refused. the directory's addresses are base relocation
+# sites of an image the loader may place anywhere. a machine whose C symbols
+# carry a prefix spells these names otherwise, which the link does not hold
+# yet, so its thread-local data is refused. a link that needs what the image
+# does not hold yet, thread-local data in a DLL, is refused naming what it
+# needs.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+use std.types.view.view_starts_with_str;
+
+use std.collections.vector;
+use std.collections.vector.Vector;
+
+use mink.base.checked;
+use mink.base.fail;
+use mink.base.fail.Fail;
+use mink.base.fail.Location;
+use mink.base.intern;
+use mink.base.intern.Interner;
+use mink.base.intern.Name;
+use mink.base.table;
+use mink.base.table.Id;
+use mink.bytes.reader;
+use mink.bytes.reader.LITTLE;
+use mink.bytes.reader.Reader;
+use mink.catalog.arch;
+use mink.catalog.output;
+use mink.catalog.output.Kind;
+use mink.format.coff.model.model.DataDirectory;
+use mink.format.coff.model.model.Piece;
+use mink.format.coff.model.model.Tls;
+use mink.format.coff.model.tables;
+use mink.format.coff.neutral.naming;
+use mink.format.coff.neutral.neutral.align_field;
+use coff_pairs: mink.format.coff.pairs;
+use mink.format.pair.Pair;
+use mink.link.boundary.Anchor;
+use mink.link.coff.build.Build;
+use mink.link.coff.build.Width;
+use mink.link.coff.build.address_of;
+use mink.link.coff.build.measured_of;
+use mink.link.coff.build.narrow;
+use mink.link.coff.build.placed_of;
+use mink.link.coff.build.relocatable;
+use mink.link.coff.build.spanned;
+use mink.link.coff.build.tile;
+use mink.link.coff.build.width_of;
+use coff_convention: mink.link.coff.convention;
+use coff_supplied:   mink.link.coff.supplied;
+use mink.link.collect.Live;
+use mink.link.collect.Ref;
+use mink.link.dynamic;
+use mink.link.image.Image;
+use mink.link.input;
+use mink.link.input.Inputs;
+use mink.link.layout;
+use mink.link.layout.Landing;
+use mink.link.layout.Layout;
+use mink.link.layout.Merged;
+use mink.link.layout.Placed;
+use mink.link.layout.Spot;
+use mink.link.reserve;
+use mink.link.reserve.Reservation;
+use mink.link.reserve.Reserved;
+use mink.link.resolve;
+use mink.link.resolve.Binding;
+use mink.link.resolve.Resolved;
+use mink.link.synthesizer;
+use mink.link.synthesizer.Context;
+use mink.model.object;
+use mink.model.object.Definition;
+use mink.model.object.Object;
+use mink.model.object.Symbol;
+use mink.model.section;
+use mink.model.symbol;
+
+# the executables, which alone hold thread-local data yet
+val EXECUTABLE_COUNT: usize                   = 3;
+val EXECUTABLES:      [EXECUTABLE_COUNT]*Kind = [EXECUTABLE_COUNT]*Kind{?output.STATIC, ?output.DYNAMIC, ?output.PIE};
+
+# the TLS directory of an image that supplies its own: the template's start
+# and end, the address of the index cell, the address of the callback array,
+# the zero fill and the characteristics, each address as wide as the image's
+pub val TLS_DIRECTORY: reserve.Measure = reserve.Measure{name: "TLS directory"};
+
+# the index cell of an image that supplies its own TLS directory, where the
+# loader writes the image's index among the thread-local blocks
+pub val TLS_INDEX: Anchor = Anchor{name: "TLS index"};
+
+# the names a CRT supplies the index cell and the bounds of the callback
+# array by, which the link defines when no input does. the TLS directory is
+# a supplied structure (coff_supplied.TLS_DIRECTORY)
+pub val TLS_CELL:  str = "_tls_index";
+val     TLS_FIRST: str = "__xl_a";
+val     TLS_LAST:  str = "__xl_z";
+
+# the start of the name of every section of the callback array, and the
+# sections of its bounds
+val TLS_CALLBACKS:     str = ".CRT$XL";
+val TLS_FIRST_SECTION: str = ".CRT$XLA";
+val TLS_LAST_SECTION:  str = ".CRT$XLZ";
+
+# the index cell is a 32-bit word
+val TLS_CELL_SIZE: u64 = 4;
+
+# the null pointer each bound of the callback array holds
+val NULL_POINTER_SIZE: usize                 = 8;
+val NULL_POINTER:      [NULL_POINTER_SIZE]u8 = [NULL_POINTER_SIZE]u8{0, 0, 0, 0, 0, 0, 0, 0};
+
+# the TLS directory's addresses, and the bytes of its fields after them: the
+# zero fill and the characteristics
+val TLS_ADDRESSES: u64 = 4;
+val TLS_TAIL:      u64 = 8;
+
+# the bounds of the callback array of an image that supplies its own TLS
+# directory, made once collection has run
+pub val CALLBACK_BOUNDS: synthesizer.Row = synthesizer.Row{
+    name:       "thread-local callback bounds",
+    stage:      ?synthesizer.AFTER_COLLECT,
+    needs:      arch.ADDRESSED,
+    kinds:      ?EXECUTABLES[0],
+    kind_count: EXECUTABLE_COUNT,
+    make:       callback_bounds,
+};
+
+# whether a section the link keeps holds thread-local data
+fun threaded(inputs: *Inputs, live: *Live) bool {
+    var i: usize = 0;
+    for (i < vector.length[Ref](?live.kept)) {
+        val at: Ref             = live.kept.data[i];
+        val o:  *Object         = input.object_of(inputs, at.input);
+        val s:  *object.Section = object.section_at(o, at.section);
+        if ((s.flags & section.TLS) != 0) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# whether the image supplies its own TLS directory: it holds thread-local
+# data and no input defines _tls_used. a machine whose C symbols carry
+# `prefix` is refused, as the link spells the names a CRT gives without one
+fun supplies(inputs: *Inputs, names: *Interner, resolved: *Resolved, live: *Live, prefix: str) res[bool, Fail] {
+    if (!threaded(inputs, live)) { ret res[bool, Fail].ok{false}; }
+    if (str_len(prefix) != 0)    { ret res[bool, Fail].err{fail.about(fail.unsupported("a PE image whose C symbols carry a prefix does not hold thread-local data yet"), prefix)}; }
+    val res_supplied: res[opt[resolve.Won], Fail] = coff_supplied.supplied(names, resolved, ?coff_supplied.TLS_DIRECTORY, prefix);
+    if (sel res_supplied.err) { ret res[bool, Fail].err{res_supplied.err}; }
+    ret res[bool, Fail].ok{sel res_supplied.ok.none};
+}
+
+# the bytes a TLS directory of an image of layout `w` takes
+fun directory_size(w: *Width) u64 {
+    ret TLS_ADDRESSES * w.shape.addr::u64 + TLS_TAIL;
+}
+
+# the bytes the TLS directory of the image `img` takes
+pub fun tls_directory(img: *Image) res[u64, Fail] {
+    val res_width_of: res[*Width, Fail] = width_of(img.target.arch);
+    if (sel res_width_of.err) { ret res[u64, Fail].err{res_width_of.err}; }
+    ret res[u64, Fail].ok{directory_size(res_width_of.ok)};
+}
+
+# reserve the TLS directory in read-only data and the index cell in written
+# data of an image that supplies its own
+pub fun declare_tls(in: *reserve.In, out: *Reserved) err[Fail] {
+    val res_arch_of: res[*Pair, Fail] = coff_pairs.of(in.arch);
+    if (sel res_arch_of.err) { ret err[Fail].err{res_arch_of.err}; }
+    val res_supplies: res[bool, Fail] = supplies(in.inputs, in.names, in.resolved, in.live, res_arch_of.ok.prefix);
+    if (sel res_supplies.err) { ret err[Fail].err{res_supplies.err}; }
+    if (!res_supplies.ok) {
+        if (cell_named(in.names, in.resolved)) { ret err[Fail].err{fail.about(fail.malformed("code the link keeps refers to the TLS index cell, but no section it keeps holds thread-local data"), TLS_CELL)}; }
+        ret err[Fail].ok{};
+    }
+    val opt_pointer_bytes: opt[u8] = arch.pointer_bytes(in.arch);
+    if (sel opt_pointer_bytes.none) { ret err[Fail].err{fail.about(fail.unsupported("the architecture states no address width"), in.arch.name)}; }
+    val res_rdata: res[str, Fail] = naming.name_of(section.Key{kind: ?section.RODATA});
+    if (sel res_rdata.err) { ret err[Fail].err{res_rdata.err}; }
+    val res_data: res[str, Fail] = naming.name_of(section.Key{kind: ?section.DATA});
+    if (sel res_data.err) { ret err[Fail].err{res_data.err}; }
+    val res_declare: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      res_rdata.ok,
+        kind:      ?section.RODATA,
+        flags:     section.ALLOC,
+        align:     opt_pointer_bytes.some::u64,
+        sizing:    reserve.Sizing.measured{?TLS_DIRECTORY},
+        placement: reserve.Placement.region_end{?reserve.CONST_END},
+        limit:     0xffff_ffff,
+        reason:    "the TLS directory passes 4 GiB",
+    });
+    if (sel res_declare.err) { ret err[Fail].err{res_declare.err}; }
+    if (relocatable(in.kind)) {
+        var k: u64 = 0;
+        for (k < TLS_ADDRESSES) {
+            val err_fixed_word: err[Fail] = reserve.fixed_word(out, reserve.Word{table: res_declare.ok, offset: k * opt_pointer_bytes.some::u64, bound: opt[dynamic.Aim].none{}});
+            if (sel err_fixed_word.err) { ret err_fixed_word; }
+            k = k + 1;
+        }
+    }
+    val res_declare_out: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      res_data.ok,
+        kind:      ?section.DATA,
+        flags:     section.ALLOC | section.WRITE,
+        align:     TLS_CELL_SIZE,
+        sizing:    reserve.Sizing.fixed{TLS_CELL_SIZE},
+        placement: reserve.Placement.region_end{?reserve.DATA_END},
+        limit:     0xffff_ffff,
+        reason:    "the TLS index cell passes 4 GiB",
+        anchor:    opt[*Anchor].some{?TLS_INDEX},
+    });
+    if (sel res_declare_out.err) { ret err[Fail].err{res_declare_out.err}; }
+    ret err[Fail].ok{};
+}
+
+# whether the link defines _tls_index itself, as kept code refers to it and
+# no input defines it
+fun cell_named(names: *Interner, resolved: *Resolved) bool {
+    val opt_find: opt[Id[Name]] = intern.find(names, TLS_CELL, str_len(TLS_CELL));
+    if (sel opt_find.none) { ret false; }
+    val opt_linked: opt[Id[resolve.Linked]] = resolve.linked_at(resolved, opt_find.some);
+    ret sel opt_linked.some;
+}
+
+# the address of the index cell the image reserved
+fun index_address(img: *Image) res[u64, Fail] {
+    val opt_anchored: opt[Id[Reservation]] = reserve.anchored(img.reserved, ?TLS_INDEX);
+    if (sel opt_anchored.none) { ret res[u64, Fail].err{fail.internal("the image reserved no TLS index cell")}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(img, opt_anchored.some);
+    if (sel res_placed_of.err) { ret res[u64, Fail].err{res_placed_of.err}; }
+    ret checked.add(Location{record: "TLS index"}, table.at[Merged](?img.layout.merged, res_placed_of.ok.merged).address, res_placed_of.ok.offset);
+}
+
+# the address of the name `text` in the image `img`: an object input's
+# definition or the link's own
+fun named_address(img: *Image, text: str) res[u64, Fail] {
+    val missing:  Fail          = fail.about(fail.malformed("the image does not define a name its TLS directory names"), text);
+    val opt_find: opt[Id[Name]] = intern.find(img.names, text, str_len(text));
+    if (sel opt_find.none) { ret res[u64, Fail].err{missing}; }
+    ret address_of(img, opt_find.some, missing);
+}
+
+# the thread-local template of an image
+# ---
+# start: where it starts
+# end:   where its initialized bytes end
+# zero:  the bytes of zero fill past them
+# align: its alignment
+rec Template {
+    start: u64;
+    end:   u64;
+    zero:  u32;
+    align: u64;
+}
+
+# the template of the laid out image: its one output section of thread-local
+# data, whose bytes up to the end of the last byte an input or table states
+# are the template, and whose zeros past them are its zero fill
+fun template_of(b: *Build) res[Template, Fail] {
+    val l:     *Layout = b.img.layout;
+    var count: usize   = 0;
+    var found: usize   = 0;
+    var i:     usize   = 0;
+    for (i < table.count[Merged](?l.merged)) {
+        if ((table.at[Merged](?l.merged, table.nth[Merged](i)).flags & section.TLS) != 0) {
+            count = count + 1;
+            found = i;
+        }
+        i = i + 1;
+    }
+    if (count > 1)  { ret res[Template, Fail].err{fail.unsupported("an image holds thread-local data in two output sections")}; }
+    if (count == 0) { ret res[Template, Fail].err{fail.internal("an image with a thread-local block holds no output section of thread-local data")}; }
+    val m:        *Merged        = table.at[Merged](?l.merged, table.nth[Merged](found));
+    val res_init: res[u64, Fail] = initialized_end(b.img, found::u32, m);
+    if (sel res_init.err) { ret res[Template, Fail].err{res_init.err}; }
+    val res_zero: res[u32, Fail] = narrow(m.size - res_init.ok, "output section", m.position::u64);
+    if (sel res_zero.err) { ret res[Template, Fail].err{res_zero.err}; }
+    val res_end: res[u64, Fail] = checked.add(Location{record: "TLS directory"}, m.address, res_init.ok);
+    if (sel res_end.err) { ret res[Template, Fail].err{res_end.err}; }
+    ret res[Template, Fail].ok{Template{start: m.address, end: res_end.ok, zero: res_zero.ok, align: m.align}};
+}
+
+# the end, from its start, of the last byte of output section `m`, of index
+# `merged`, that an input section or a reserved table states rather than
+# leaves as zero fill
+fun initialized_end(img: *Image, merged: u32, m: *Merged) res[u64, Fail] {
+    val l:   *Layout = img.layout;
+    var end: u64     = 0;
+    var i:   usize   = 0;
+    for (i < table.count[Landing](?l.landings)) {
+        val g: *Landing = table.at[Landing](?l.landings, table.nth[Landing](i));
+        i = i + 1;
+        if (g.merged.index != merged) { cnt; }
+        val s: *object.Section = object.section_at(input.object_of(img.inputs, g.at.input), g.at.section);
+        if (sel s.contents.zero)     { cnt; }
+        if (g.offset + g.size > end) { end = g.offset + g.size; }
+    }
+    var k: usize = 0;
+    for (k < vector.length[Spot](?l.tables)) {
+        val sp: Spot = l.tables.data[k];
+        if (sel sp.section) {
+            val stop: u64 = sp.section.offset + table.at[Reservation](?img.reserved.tables, table.nth[Reservation](k)).size;
+            if (sp.section.merged.index == merged && stop > end) { end = stop; }
+        }
+        k = k + 1;
+    }
+    if (end > m.size) { ret res[u64, Fail].err{fail.internal("thread-local data lies past its output section")}; }
+    ret res[u64, Fail].ok{end};
+}
+
+# the TLS directory of an image that holds thread-local data and the data
+# directory naming it: the definition of _tls_used an input holds, its
+# characteristics stating the template's alignment, or else the table the
+# image reserved
+pub fun tls_out(b: *Build) err[Fail] {
+    val opt_held: opt[layout.Tls] = b.img.layout.tls;
+    if (sel opt_held.none) { ret err[Fail].ok{}; }
+    val res_template_of: res[Template, Fail] = template_of(b);
+    if (sel res_template_of.err) { ret err[Fail].err{res_template_of.err}; }
+    val res_arch_of: res[*Pair, Fail] = coff_pairs.of(b.img.target.arch);
+    if (sel res_arch_of.err) { ret err[Fail].err{res_arch_of.err}; }
+    val res_supplied: res[opt[resolve.Won], Fail] = coff_supplied.supplied(b.img.names, b.img.resolved, ?coff_supplied.TLS_DIRECTORY, res_arch_of.ok.prefix);
+    if (sel res_supplied.err) { ret err[Fail].err{res_supplied.err}; }
+    var err_supplied_out: err[Fail] = err[Fail].ok{};
+    if (sel res_supplied.ok.some) { err_supplied_out = supplied_out(b, res_supplied.ok.some.binding, res_template_of.ok); }
+    or                            { err_supplied_out = reserved_out(b, res_template_of.ok); }
+    if (sel err_supplied_out.err) { ret err[Fail].err{fail.in_record(err_supplied_out.err, "TLS directory")}; }
+    ret err[Fail].ok{};
+}
+
+# the TLS directory the image reserved, naming the template `t`, the index
+# cell and the callbacks past the first bound of their array
+fun reserved_out(b: *Build, t: Template) err[Fail] {
+    val opt_measured_of: opt[Id[Reservation]] = measured_of(b.img, ?TLS_DIRECTORY);
+    if (sel opt_measured_of.none) { ret err[Fail].err{fail.internal("the image reserved no TLS directory")}; }
+    val size: u64 = directory_size(b.width);
+    if (table.at[Reservation](?b.img.reserved.tables, opt_measured_of.some).size != size) { ret err[Fail].err{fail.internal("the TLS directory is not the size layout left for it")}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(b.img, opt_measured_of.some);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    val res_rva: res[u32, Fail] = spanned(b, res_placed_of.ok, size, "TLS directory");
+    if (sel res_rva.err) { ret err[Fail].err{res_rva.err}; }
+    val res_index: res[u64, Fail] = index_address(b.img);
+    if (sel res_index.err) { ret err[Fail].err{res_index.err}; }
+    val res_first: res[u64, Fail] = named_address(b.img, TLS_FIRST);
+    if (sel res_first.err) { ret err[Fail].err{res_first.err}; }
+    val res_callbacks: res[u64, Fail] = checked.add(Location{record: "TLS directory"}, res_first.ok, b.width.shape.addr::u64);
+    if (sel res_callbacks.err) { ret err[Fail].err{res_callbacks.err}; }
+    val res_field: res[u64, Fail] = align_field(t.align);
+    if (sel res_field.err) { ret err[Fail].err{res_field.err}; }
+    val d:        Tls       = Tls{raw_start: t.start, raw_end: t.end, index_address: res_index.ok, callbacks: res_callbacks.ok, zero_fill: t.zero, characteristics: res_field.ok::u32};
+    val err_tile: err[Fail] = tile(b, res_placed_of.ok.merged, res_placed_of.ok.offset, size, Piece.tls{d});
+    if (sel err_tile.err) { ret err_tile; }
+    b.dirs[tables.IMAGE_DIRECTORY_ENTRY_TLS.value::usize] = DataDirectory{rva: res_rva.ok, size: size::u32};
+    ret err[Fail].ok{};
+}
+
+# the TLS directory the input definition `bn` of _tls_used holds, as it
+# holds it but for its characteristics, which state the alignment of the
+# template `t`
+fun supplied_out(b: *Build, bn: *Binding, t: Template) err[Fail] {
+    val img: *Image  = b.img;
+    val o:   *Object = input.object_of(img.inputs, bn.input);
+    val sym: *Symbol = object.symbol_at(o, bn.symbol);
+    if (!sel sym.def.placed) { ret err[Fail].err{fail.about(fail.malformed("the TLS directory an input defines lies in no section"), coff_supplied.TLS_DIRECTORY.bare.name)}; }
+    val res_pos: res[opt[layout.Position], Fail] = layout.locate(img.layout, img.pieces, Ref{input: bn.input, section: sym.def.placed.section}, sym.def.placed.offset);
+    if (sel res_pos.err)     { ret err[Fail].err{res_pos.err}; }
+    if (sel res_pos.ok.none) { ret err[Fail].err{fail.about(fail.malformed("the TLS directory an input defines lies in no output section"), coff_supplied.TLS_DIRECTORY.bare.name)}; }
+    val p:    layout.Position = res_pos.ok.some;
+    val size: u64             = directory_size(b.width);
+    val m:    *Merged         = table.at[Merged](?img.layout.merged, p.merged);
+    if (!section.has(m.kind, section.BITS) || p.offset > m.size || size > m.size - p.offset) {
+        ret err[Fail].err{fail.about(fail.malformed("the TLS directory an input defines passes the bytes of its section"), coff_supplied.TLS_DIRECTORY.bare.name)};
+    }
+    val rel: *Vector[u8] = ?img.relocated.bytes;
+    if (p.file > vector.length[u8](rel)::u64 || size > vector.length[u8](rel)::u64 - p.file) { ret err[Fail].err{fail.internal("a TLS directory lies past the relocated bytes")}; }
+    val res_rva: res[u32, Fail] = spanned(b, Placed{merged: p.merged, offset: p.offset}, size, "TLS directory");
+    if (sel res_rva.err) { ret err[Fail].err{res_rva.err}; }
+    var r:                  Reader    = reader.make("TLS directory", ?rel.data[p.file::usize], size::usize, LITTLE);
+    var d:                  Tls       = Tls{};
+    val err_directory_read: err[Fail] = directory_read(?r, b.width.shape.addr, ?d);
+    if (sel err_directory_read.err) { ret err_directory_read; }
+    val res_field: res[u64, Fail] = align_field(t.align);
+    if (sel res_field.err) { ret err[Fail].err{res_field.err}; }
+    d.characteristics = ((d.characteristics::u64 & ~tables.SCN_ALIGN_MASK.value) | res_field.ok)::u32;
+    val err_tile: err[Fail] = tile(b, p.merged, p.offset, size, Piece.tls{d});
+    if (sel err_tile.err) { ret err_tile; }
+    b.dirs[tables.IMAGE_DIRECTORY_ENTRY_TLS.value::usize] = DataDirectory{rva: res_rva.ok, size: size::u32};
+    ret err[Fail].ok{};
+}
+
+# the TLS directory at `r`, its addresses `width` bytes wide, into `out`
+fun directory_read(r: *Reader, width: usize, out: *Tls) err[Fail] {
+    val res_start: res[u64, Fail] = reader.uint(r, width);
+    if (sel res_start.err) { ret err[Fail].err{res_start.err}; }
+    val res_end: res[u64, Fail] = reader.uint(r, width);
+    if (sel res_end.err) { ret err[Fail].err{res_end.err}; }
+    val res_index: res[u64, Fail] = reader.uint(r, width);
+    if (sel res_index.err) { ret err[Fail].err{res_index.err}; }
+    val res_callbacks: res[u64, Fail] = reader.uint(r, width);
+    if (sel res_callbacks.err) { ret err[Fail].err{res_callbacks.err}; }
+    val res_zero: res[u32, Fail] = reader.u32(r);
+    if (sel res_zero.err) { ret err[Fail].err{res_zero.err}; }
+    val res_u32: res[u32, Fail] = reader.u32(r);
+    if (sel res_u32.err) { ret err[Fail].err{res_u32.err}; }
+    @out = Tls{raw_start: res_start.ok, raw_end: res_end.ok, index_address: res_index.ok, callbacks: res_callbacks.ok, zero_fill: res_zero.ok, characteristics: res_u32.ok};
+    ret err[Fail].ok{};
+}
+
+# the .CRT$XLA and .CRT$XLZ bounds of the callback array of an image that
+# supplies its own TLS directory, each a null pointer named as a CRT names it
+fun callback_bounds(c: *Context, o: *Object) res[bool, Fail] {
+    val res_supplies: res[bool, Fail] = supplies(c.inputs, c.names, c.resolved, c.live, c.pair.prefix);
+    if (sel res_supplies.err) { ret res_supplies; }
+    if (!res_supplies.ok)     { ret res[bool, Fail].ok{false}; }
+    val opt_pointer_bytes: opt[u8] = arch.pointer_bytes(c.target.arch);
+    if (sel opt_pointer_bytes.none)                        { ret res[bool, Fail].err{fail.about(fail.unsupported("the architecture states no address width"), c.target.arch.name)}; }
+    if (opt_pointer_bytes.some::usize > NULL_POINTER_SIZE) { ret res[bool, Fail].err{fail.internal("an address is wider than the null pointer the link holds")}; }
+    val err_kept: err[Fail] = callbacks_bounded(c.inputs, c.live);
+    if (sel err_kept.err) { ret res[bool, Fail].err{err_kept.err}; }
+    val err_first: err[Fail] = null_bound(o, TLS_FIRST_SECTION, TLS_FIRST, opt_pointer_bytes.some::u64);
+    if (sel err_first.err) { ret res[bool, Fail].err{err_first.err}; }
+    val err_last: err[Fail] = null_bound(o, TLS_LAST_SECTION, TLS_LAST, opt_pointer_bytes.some::u64);
+    if (sel err_last.err) { ret res[bool, Fail].err{err_last.err}; }
+    ret res[bool, Fail].ok{true};
+}
+
+# refuse a callback section the link keeps that is not read-only data, as
+# the bounds are, since it would lie in another output section, outside the
+# array they close
+fun callbacks_bounded(inputs: *Inputs, live: *Live) err[Fail] {
+    var i: usize = 0;
+    for (i < vector.length[Ref](?live.kept)) {
+        val at: Ref             = live.kept.data[i];
+        val o:  *Object         = input.object_of(inputs, at.input);
+        val s:  *object.Section = object.section_at(o, at.section);
+        i = i + 1;
+        val res_section_name: res[View, Fail] = object.section_name(o, s, coff_convention.LAYOUT.naming);
+        if (sel res_section_name.err)                                                                               { ret err[Fail].err{res_section_name.err}; }
+        if (!view_starts_with_str(res_section_name.ok, TLS_CALLBACKS) || section.joined(s.kind) == ?section.RODATA) { cnt; }
+        ret err[Fail].err{fail.in_file(fail.unsupported("a thread-local callback section is not read-only data, so it lies outside the bounds of the callback array"), input.at(inputs, at.input).name)};
+    }
+    ret err[Fail].ok{};
+}
+
+# a section of `o` named `section_name` holding a null pointer of `width`
+# bytes, which the symbol `name` defines
+fun null_bound(o: *Object, section_name: str, name: str, width: u64) err[Fail] {
+    val res_name_str: res[Id[Name], Fail] = object.name_str(o, section_name);
+    if (sel res_name_str.err) { ret err[Fail].err{res_name_str.err}; }
+    val res_held: res[object.Contents, Fail] = object.own(o, ?NULL_POINTER[0], width::usize);
+    if (sel res_held.err) { ret err[Fail].err{res_held.err}; }
+    val res_sec: res[Id[object.Section], Fail] = object.add_section(o, object.Section{
+        name:        opt[Id[Name]].some{res_name_str.ok},
+        kind:        ?section.THREAD_CALLBACKS,
+        flags:       section.THREAD_CALLBACKS.flags,
+        align:       width,
+        contents:    res_held.ok,
+        disposition: ?section.ROOT,
+    });
+    if (sel res_sec.err) { ret err[Fail].err{res_sec.err}; }
+    val res_name: res[Id[Name], Fail] = object.name_str(o, name);
+    if (sel res_name.err) { ret err[Fail].err{res_name.err}; }
+    val res_sym: res[Id[Symbol], Fail] = object.add_symbol(o, Symbol{
+        name:       res_name.ok,
+        binding:    ?symbol.GLOBAL,
+        visibility: ?symbol.DEFAULT,
+        kind:       ?symbol.DATA,
+        def:        Definition.placed{object.Place{section: res_sec.ok, offset: 0}},
+        size:       object.sized(width),
+    });
+    if (sel res_sym.err) { ret err[Fail].err{res_sym.err}; }
+    ret err[Fail].ok{};
+}

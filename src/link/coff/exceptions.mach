@@ -1,0 +1,240 @@
+# the function table of a PE image, .pdata
+#
+# the inputs' function tables, .pdata, lie in one output section laid out and
+# relocated as any other, each entry living with the function it names. the
+# writer reads the relocated entries in the layout the machine's function
+# table row states, sorts them by the address their function starts at, as
+# the loader's binary search needs, and names them in the exception
+# directory. an ARM64 entry's unwind word is kept as written, packed or the
+# address of its .xdata. an image of two output sections of function tables,
+# or of a machine with no function table layout, is refused.
+
+use std.collections.sort;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+
+use mink.base.fail;
+use mink.base.fail.Fail;
+use mink.base.table;
+use mink.base.table.Id;
+use mink.base.table.Table;
+use mink.base.vectors;
+use mink.bytes.reader;
+use mink.bytes.reader.LITTLE;
+use mink.bytes.reader.Reader;
+use mink.format.coff.model.model;
+use mink.format.coff.model.model.Body;
+use mink.format.coff.model.model.Exceptions;
+use mink.format.coff.model.model.FunctionTable;
+use mink.format.coff.model.model.Piece;
+use mink.format.coff.model.model.RuntimeFunction;
+use mink.format.coff.model.model.RuntimeFunctionArm64;
+use mink.link.coff.build.Build;
+use mink.link.coff.build.measured_of;
+use mink.link.coff.build.order_u32;
+use mink.link.coff.build.padding;
+use mink.link.coff.build.placed_of;
+use mink.link.coff.build.rva_of;
+use mink.link.coff.build.table_address;
+use coff_convention: mink.link.coff.convention;
+use mink.link.coff.delay.DELAY_FUNCTIONS;
+use mink.link.coff.delay.DELAY_TAILS;
+use mink.link.coff.delay.DELAY_UNWIND;
+use mink.link.coff.delay.Tails;
+use mink.link.coff.delay.delayed_count;
+use mink.link.coff.delay.tails_of;
+use mink.link.image.Image;
+use mink.link.layout.Merged;
+use mink.link.layout.Placed;
+use mink.link.reserve.Reservation;
+
+# the function table of output section `m`, `id`, `raw` in the file, in the
+# layout of `machine`: its relocated entries and the entries of the tail
+# merges it ends with, sorted by where their functions start, then zeros. an
+# ARM64EC image's native table is its x64 table's apart
+pub fun exceptions_body(b: *Build, id: Id[Merged], m: *Merged, raw: u64, machine: u16) res[Body, Fail] {
+    val opt_function_table: opt[*FunctionTable] = model.function_table(machine::u64);
+    if (sel opt_function_table.none) { ret res[Body, Fail].err{fail.about(fail.unsupported("the machine has no function table layout"), b.img.target.arch.name)}; }
+    val size: u64 = model.entry_size(opt_function_table.some);
+    if (m.size % size != 0) { ret res[Body, Fail].err{fail.valued(fail.malformed("a function table is not a whole number of entries"), m.size::i128)}; }
+    val res_read: res[u64, Fail] = delay_entries_at(b.img, id, m);
+    if (sel res_read.err) { ret res[Body, Fail].err{res_read.err}; }
+    val rel: *Vector[u8] = ?b.img.relocated.bytes;
+    if (m.offset > vector.length[u8](rel)::u64 || res_read.ok > vector.length[u8](rel)::u64 - m.offset) {
+        ret res[Body, Fail].err{fail.internal("a function table lies past the relocated bytes")};
+    }
+    var r:               Reader                = reader.make("function table", ?rel.data[m.offset::usize], res_read.ok::usize, LITTLE);
+    val n:               usize                 = (res_read.ok / size)::usize;
+    var res_x64_entries: res[Exceptions, Fail] = res[Exceptions, Fail].err{fail.internal("the function table was not read")};
+    if (opt_function_table.some.ended) { res_x64_entries = x64_entries(b.a, ?r, n); }
+    or                                 { res_x64_entries = arm_entries(b.a, ?r, n); }
+    if (sel res_x64_entries.err)       { ret res[Body, Fail].err{res_x64_entries.err}; }
+    if (res_read.ok != m.size) {
+        val err_tails: err[Fail] = tail_entries(b, ?res_x64_entries.ok);
+        if (sel err_tails.err) {
+            var lost:        Exceptions = res_x64_entries.ok;
+            val err_dropped: err[Fail]  = exceptions_dnit(?lost);
+            ret res[Body, Fail].err{err_tails.err};
+        }
+    }
+    var tiles:            Table[Piece]         = table.init[Piece](b.a);
+    val res_tiles_pushed: res[Id[Piece], Fail] = table.push[Piece](?tiles, Piece.exceptions{res_x64_entries.ok});
+    if (sel res_tiles_pushed.err) {
+        var lost:        Exceptions = res_x64_entries.ok;
+        val err_dropped: err[Fail]  = exceptions_dnit(?lost);
+        ret res[Body, Fail].err{res_tiles_pushed.err};
+    }
+    val err_pad: err[Fail] = padding(b, ?tiles, raw - m.size);
+    if (sel err_pad.err) {
+        val err_dropped: err[Fail] = model.pieces_dnit(?tiles);
+        ret res[Body, Fail].err{err_pad.err};
+    }
+    ret res[Body, Fail].ok{Body.tiled{tiles}};
+}
+
+# where the function table entries of the tail merges start in output
+# section `id`, `m`, which they end, its size where it holds none of them
+fun delay_entries_at(img: *Image, id: Id[Merged], m: *Merged) res[u64, Fail] {
+    val opt_functions: opt[Id[Reservation]] = measured_of(img, ?DELAY_FUNCTIONS);
+    if (sel opt_functions.none) { ret res[u64, Fail].ok{m.size}; }
+    val res_placed: res[Placed, Fail] = placed_of(img, opt_functions.some);
+    if (sel res_placed.err)                     { ret res[u64, Fail].err{res_placed.err}; }
+    if (res_placed.ok.merged.index != id.index) { ret res[u64, Fail].ok{m.size}; }
+    val size: u64 = table.at[Reservation](?img.reserved.tables, opt_functions.some).size;
+    if (res_placed.ok.offset + size != m.size) { ret res[u64, Fail].err{fail.internal("the delay tail merge functions do not end their function table")}; }
+    ret res[u64, Fail].ok{res_placed.ok.offset};
+}
+
+# add to `e` the function table entry of each tail merge, naming the unwind
+# information they share or holding their packed unwind word, sorted with
+# the rest
+fun tail_entries(b: *Build, e: *Exceptions) err[Fail] {
+    val img:        *Image                           = b.img;
+    val opt_unwind: opt[*coff_convention.TailUnwind] = coff_convention.tail_unwind(img.target.arch);
+    if (sel opt_unwind.none) { ret err[Fail].err{fail.about(fail.unsupported("the architecture has no delay tail merge unwinding"), img.target.arch.name)}; }
+    val u:         *coff_convention.TailUnwind = opt_unwind.some;
+    val opt_tails: opt[Id[Reservation]]        = measured_of(img, ?DELAY_TAILS);
+    if (sel opt_tails.none) { ret err[Fail].err{fail.internal("the image reserved no delay tail merges")}; }
+    val res_count: res[usize, Fail] = delayed_count(img);
+    if (sel res_count.err) { ret err[Fail].err{res_count.err}; }
+    val res_tails: res[Tails, Fail] = tails_of(img);
+    if (sel res_tails.err) { ret err[Fail].err{res_tails.err}; }
+    val res_start: res[u64, Fail] = table_address(img, opt_tails.some);
+    if (sel res_start.err) { ret err[Fail].err{res_start.err}; }
+    var info: u32 = 0;
+    if (u.len != 0) {
+        val opt_info: opt[Id[Reservation]] = measured_of(img, ?DELAY_UNWIND);
+        if (sel opt_info.none) { ret err[Fail].err{fail.internal("the image reserved no delay tail merge unwind information")}; }
+        val res_info: res[u64, Fail] = table_address(img, opt_info.some);
+        if (sel res_info.err) { ret err[Fail].err{res_info.err}; }
+        val res_info_rva: res[u32, Fail] = rva_of(b, res_info.ok, "delay tail merge unwind", 0);
+        if (sel res_info_rva.err) { ret err[Fail].err{res_info_rva.err}; }
+        info = res_info_rva.ok;
+    }
+    var k: usize = 0;
+    for (k < res_count.ok) {
+        val res_begin: res[u32, Fail] = rva_of(b, res_start.ok + k::u64 * res_tails.ok.stride, "delay tail merge", k::u64);
+        if (sel res_begin.err) { ret err[Fail].err{res_begin.err}; }
+        val begin: u32 = res_begin.ok;
+        k = k + 1;
+        if (sel e.x64) {
+            if (u.len == 0) { ret err[Fail].err{fail.internal("a function table that states where functions end names no tail merge unwind information")}; }
+            val err_x64: err[Fail] = vectors.push[RuntimeFunction](?e.x64, RuntimeFunction{begin: begin, end: begin + res_tails.ok.template.len::u32, unwind: info});
+            if (sel err_x64.err) { ret err_x64; }
+        }
+        or (sel e.arm64) {
+            var word: u32 = u.packed;
+            if (u.len != 0) { word = info; }
+            val err_arm: err[Fail] = vectors.push[RuntimeFunctionArm64](?e.arm64, RuntimeFunctionArm64{begin: begin, unwind: word});
+            if (sel err_arm.err) { ret err_arm; }
+        }
+    }
+    if (sel e.x64)   { sort.sort_by[RuntimeFunction](e.x64.data, vector.length[RuntimeFunction](?e.x64), order_x64); }
+    or (sel e.arm64) { sort.sort_by[RuntimeFunctionArm64](e.arm64.data, vector.length[RuntimeFunctionArm64](?e.arm64), order_arm); }
+    ret err[Fail].ok{};
+}
+
+fun exceptions_dnit(e: *Exceptions) err[Fail] {
+    if (sel e.x64) { ret vectors.dnit[RuntimeFunction](?e.x64); }
+    ret vectors.dnit[RuntimeFunctionArm64](?e.arm64);
+}
+
+# the `n` entries that state where their functions end at `r`, sorted
+fun x64_entries(a: *A.Allocator, r: *Reader, n: usize) res[Exceptions, Fail] {
+    var tab:           Vector[RuntimeFunction] = vector.init[RuntimeFunction](a);
+    val err_grow:      err[Fail]               = vectors.grow[RuntimeFunction](?tab, n);
+    var err_x64_entry: err[Fail]               = err[Fail].ok{};
+    if (sel err_grow.err) { err_x64_entry = err[Fail].err{err_grow.err}; }
+    var i: usize = 0;
+    for (sel err_x64_entry.ok && i < n) {
+        err_x64_entry = x64_entry(r, ?tab.data[i]);
+        i             = i + 1;
+    }
+    if (sel err_x64_entry.err) {
+        val err_dropped: err[Fail] = vectors.dnit[RuntimeFunction](?tab);
+        ret res[Exceptions, Fail].err{err_x64_entry.err};
+    }
+    sort.sort_by[RuntimeFunction](tab.data, n, order_x64);
+    ret res[Exceptions, Fail].ok{Exceptions.x64{tab}};
+}
+
+# the `n` entries of one unwind word at `r`, sorted, each word as written
+fun arm_entries(a: *A.Allocator, r: *Reader, n: usize) res[Exceptions, Fail] {
+    var tab:           Vector[RuntimeFunctionArm64] = vector.init[RuntimeFunctionArm64](a);
+    val err_grow:      err[Fail]                    = vectors.grow[RuntimeFunctionArm64](?tab, n);
+    var err_arm_entry: err[Fail]                    = err[Fail].ok{};
+    if (sel err_grow.err) { err_arm_entry = err[Fail].err{err_grow.err}; }
+    var i: usize = 0;
+    for (sel err_arm_entry.ok && i < n) {
+        err_arm_entry = arm_entry(r, ?tab.data[i]);
+        i             = i + 1;
+    }
+    if (sel err_arm_entry.err) {
+        val err_dropped: err[Fail] = vectors.dnit[RuntimeFunctionArm64](?tab);
+        ret res[Exceptions, Fail].err{err_arm_entry.err};
+    }
+    sort.sort_by[RuntimeFunctionArm64](tab.data, n, order_arm);
+    ret res[Exceptions, Fail].ok{Exceptions.arm64{tab}};
+}
+
+fun x64_entry(r: *Reader, out: *RuntimeFunction) err[Fail] {
+    val res_begin: res[u32, Fail] = reader.u32(r);
+    if (sel res_begin.err) { ret err[Fail].err{res_begin.err}; }
+    val res_end: res[u32, Fail] = reader.u32(r);
+    if (sel res_end.err) { ret err[Fail].err{res_end.err}; }
+    val res_unwind: res[u32, Fail] = reader.u32(r);
+    if (sel res_unwind.err) { ret err[Fail].err{res_unwind.err}; }
+    @out = RuntimeFunction{begin: res_begin.ok, end: res_end.ok, unwind: res_unwind.ok};
+    ret err[Fail].ok{};
+}
+
+fun arm_entry(r: *Reader, out: *RuntimeFunctionArm64) err[Fail] {
+    val res_begin: res[u32, Fail] = reader.u32(r);
+    if (sel res_begin.err) { ret err[Fail].err{res_begin.err}; }
+    val res_unwind: res[u32, Fail] = reader.u32(r);
+    if (sel res_unwind.err) { ret err[Fail].err{res_unwind.err}; }
+    @out = RuntimeFunctionArm64{begin: res_begin.ok, unwind: res_unwind.ok};
+    ret err[Fail].ok{};
+}
+
+# entries by where their functions start, then by every other field, so equal
+# starts sort the same in every link
+fun order_x64(x: *RuntimeFunction, y: *RuntimeFunction) i64 {
+    val k: i64 = order_u32(x.begin, y.begin);
+    if (k != 0) { ret k; }
+    val e: i64 = order_u32(x.end, y.end);
+    if (e != 0) { ret e; }
+    ret order_u32(x.unwind, y.unwind);
+}
+
+fun order_arm(x: *RuntimeFunctionArm64, y: *RuntimeFunctionArm64) i64 {
+    val k: i64 = order_u32(x.begin, y.begin);
+    if (k != 0) { ret k; }
+    ret order_u32(x.unwind, y.unwind);
+}

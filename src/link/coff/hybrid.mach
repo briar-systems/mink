@@ -32,7 +32,6 @@ use std.types.view.View;
 use std.types.view.view_eq_str;
 
 use A: std.allocator;
-use std.collections.map;
 use std.collections.vector;
 use std.collections.vector.Vector;
 
@@ -41,21 +40,39 @@ use mink.base.fail;
 use mink.base.fail.Fail;
 use mink.base.fail.Location;
 use mink.base.intern;
-use mink.base.store;
 use mink.base.table;
 use mink.base.table.Id;
 use mink.base.table.Table;
 use mink.base.vectors;
+use mink.bytes.reader.LITTLE;
+use mink.bytes.sink;
+use mink.bytes.sink.Sink;
 use mink.catalog.arch.Arch;
 use mink.catalog.slot;
 use mink.format.coff.model.model;
+use mink.format.coff.model.model.DataDirectory;
 use mink.format.coff.model.tables;
 use mink.format.coff.neutral.naming;
 use mink.link.boundary.Anchor;
+use mink.link.coff.build.Build;
+use mink.link.coff.build.anchored_address;
+use mink.link.coff.build.forwards_address;
+use mink.link.coff.build.kept;
+use mink.link.coff.build.measured_of;
+use mink.link.coff.build.placed_of;
+use mink.link.coff.build.raw_tile;
+use mink.link.coff.build.rva_of;
+use mink.link.coff.build.table_address;
 use coff_convention: mink.link.coff.convention;
 use coff_export:     mink.link.coff.export;
 use mink.link.coff.export.Export;
 use mink.link.coff.export.Exports;
+use mink.link.coff.forward.FAST_FORWARDS;
+use mink.link.coff.forward.FORWARD_SIZE;
+use mink.link.coff.forward.Forwards;
+use mink.link.coff.forward.forwards_add;
+use mink.link.coff.forward.forwards_dnit;
+use mink.link.coff.forward.forwards_init;
 use coff_supplied: mink.link.coff.supplied;
 use mink.link.dynamic;
 use mink.link.dynamic.Entry;
@@ -63,12 +80,15 @@ use link_image: mink.link.image;
 use mink.link.image.Image;
 use mink.link.input;
 use mink.link.layout;
+use mink.link.layout.Layout;
 use mink.link.layout.Merged;
+use mink.link.layout.Placed;
 use mink.link.reserve;
 use mink.link.reserve.Reservation;
 use mink.link.reserve.Reserved;
 use mink.link.resolve;
 use mink.link.resolve.Binding;
+use link_template: mink.link.template;
 use mink.model.object;
 use mink.model.object.Object;
 use mink.model.section;
@@ -78,10 +98,6 @@ use mink.model.symbol;
 # entry points, the redirections and the copy of the auxiliary import
 # address table, measured from the laid out image
 pub val TABLES: reserve.Measure = reserve.Measure{name: "ARM64EC tables"};
-
-# the fast-forward sequences, one per native function an emulated caller
-# enters through one, measured from the laid out image
-pub val FAST_FORWARDS: reserve.Measure = reserve.Measure{name: "fast-forward sequences"};
 
 # where the metadata starts, which `__chpe_metadata` names
 pub val METADATA: Anchor = Anchor{name: "ARM64EC metadata"};
@@ -172,9 +188,6 @@ pub val CELL_SIZE: u64 = 8;
 pub val LOAD_CONFIG_SIZE: u64 = 0xd0;
 pub val CHPE_POINTER:     u64 = 0xc8;
 
-# a fast-forward sequence takes sixteen bytes
-pub val FORWARD_SIZE: u64 = 16;
-
 # a code map range takes a start and a length, an entry range a start, an
 # end and the entry point, and a redirection a source and a destination,
 # each word four bytes
@@ -191,35 +204,6 @@ pub rec Range {
     start: u64;
     size:  u64;
     kind:  u64;
-}
-
-# the native functions an emulated caller enters through a fast-forward
-# sequence
-# ---
-# list:  their addresses, in the order of the sequences
-# index: per address, its place in `list`
-pub rec Forwards {
-    list:  Vector[u64];
-    index: map.Map[u64, u32];
-}
-
-# no forwards yet, held by `a`
-# ---
-# a:   the allocator, borrowed
-# ret: an empty set
-pub fun forwards_init(a: *A.Allocator) Forwards {
-    ret Forwards{list: vector.init[u64](a), index: map.init[u64, u32](a)};
-}
-
-# give back what `f` holds
-# ---
-# f:   the forwards
-# ret: nothing, or the first failure releasing them
-pub fun forwards_dnit(f: *Forwards) err[Fail] {
-    val err_list:  err[Fail]    = vectors.dnit[u64](?f.list);
-    val err_index: err[A.Error] = map.dnit[u64, u32](?f.index);
-    if (sel err_index.err) { ret fail.kept(err_list, err[Fail].err{fail.refused(err_index.err)}); }
-    ret err_list;
 }
 
 # what the link lays for an ARM64EC image
@@ -442,7 +426,7 @@ pub fun forwards_of(img: *Image, out: *Forwards) err[Fail] {
         val res_address_of: res[u64, Fail] = link_image.address_of(?img.entry);
         if (sel res_address_of.ok) {
             if (native_code(img, res_address_of.ok)) {
-                val err_once: err[Fail] = once(out, res_address_of.ok);
+                val err_once: err[Fail] = forwards_add(out, res_address_of.ok);
                 if (sel err_once.err) { ret err_once; }
             }
         }
@@ -469,29 +453,10 @@ fun exported(img: *Image, x: *Exports, out: *Forwards) err[Fail] {
         if (!symbol.names(def.kind, symbol.CODE)) { cnt; }
         val opt_value_of: opt[u64] = layout.value_of(img.layout, bn.input, bn.symbol);
         if (sel opt_value_of.none) { cnt; }
-        val err_once: err[Fail] = once(out, opt_value_of.some);
+        val err_once: err[Fail] = forwards_add(out, opt_value_of.some);
         if (sel err_once.err) { ret err_once; }
     }
     ret err[Fail].ok{};
-}
-
-# append `v` unless `out` holds it
-fun once(out: *Forwards, v: u64) err[Fail] {
-    val opt_held: opt[usize] = forward_index(out, v);
-    if (sel opt_held.some) { ret err[Fail].ok{}; }
-    val at:         u32                = vector.length[u64](?out.list)::u32;
-    val res_insert: res[bool, A.Error] = map.insert[u64, u32](?out.index, v, at);
-    if (sel res_insert.err) { ret err[Fail].err{fail.refused(res_insert.err)}; }
-    ret vectors.push[u64](?out.list, v);
-}
-
-# the index among `forwards` of the sequence that enters the native function
-# at `address`, none where no sequence enters it
-pub fun forward_index(forwards: *Forwards, address: u64) opt[usize] {
-    var key:    u64       = address;
-    val opt_at: opt[*u32] = map.get[u64, u32](?forwards.index, ?key);
-    if (sel opt_at.none) { ret opt[usize].none{}; }
-    ret opt[usize].some{(@opt_at.some)::usize};
 }
 
 # per import address of `img`, the exit thunk an input's bridge names for
@@ -605,4 +570,305 @@ pub fun words(p: *Plan, image: u64, base: u64, aux: u64, rfe: u64, rfe_size: u64
         out[0][CELL_ROWS[c].word] = (cells + c::u64 * CELL_SIZE - image)::u32;
         c                         = c + 1;
     }
+}
+
+# the address of the auxiliary import address table, zero where the image
+# imports nothing
+fun aux_address(img: *Image) res[u64, Fail] {
+    val opt_held: opt[Id[Reservation]] = img.reserved.held[slot.AUX_IAT.at::usize];
+    if (sel opt_held.none) { ret res[u64, Fail].ok{0}; }
+    ret table_address(img, opt_held.some);
+}
+
+# the native function table of an ARM64EC image, its address and bytes, zero
+# where it holds none
+rec Rfe {
+    address: u64;
+    size:    u64;
+}
+
+fun rfe_of(img: *Image) Rfe {
+    val l: *Layout = img.layout;
+    var i: usize   = 0;
+    for (i < vector.length[Id[Merged]](?l.order)) {
+        val m: *Merged = table.at[Merged](?l.merged, l.order.data[i]);
+        i = i + 1;
+        if (!kept(m) || m.kind != ?section.FUNCTION_TABLE) { cnt; }
+        if (x64_functions(img, m))                         { cnt; }
+        ret Rfe{address: m.address, size: m.size};
+    }
+    ret Rfe{};
+}
+
+# the base relocation sites of the ARM64EC tables of `img`: each auxiliary
+# import address and its copy that holds an import check's address, and the
+# metadata pointer of the load configuration the link lays
+pub fun hybrid_sites(img: *Image, out: *Vector[u64]) err[Fail] {
+    val opt_anchored: opt[Id[Reservation]] = reserve.anchored(img.reserved, ?METADATA);
+    if (sel opt_anchored.none) { ret err[Fail].ok{}; }
+    val res_base: res[u64, Fail] = table_address(img, opt_anchored.some);
+    if (sel res_base.err) { ret err[Fail].err{res_base.err}; }
+    var p:             Plan      = init(img);
+    val err_plan:      err[Fail] = plan(img, ?p);
+    var err_aux_sites: err[Fail] = err_plan;
+    if (sel err_plan.ok) { err_aux_sites = aux_sites(img, ?p, res_base.ok, out); }
+    err_aux_sites = fail.kept(err_aux_sites, dnit(?p));
+    if (sel err_aux_sites.err) { ret err_aux_sites; }
+    val res_anchored_address: res[opt[u64], Fail] = anchored_address(img, ?LOAD_CONFIG);
+    if (sel res_anchored_address.err)     { ret err[Fail].err{res_anchored_address.err}; }
+    if (sel res_anchored_address.ok.none) { ret err[Fail].ok{}; }
+    val err_out_pushed: err[Fail] = vectors.push[u64](out, res_anchored_address.ok.some + CHPE_POINTER);
+    if (sel err_out_pushed.err) { ret err[Fail].err{err_out_pushed.err}; }
+    ret err[Fail].ok{};
+}
+
+fun aux_sites(img: *Image, p: *Plan, base: u64, out: *Vector[u64]) err[Fail] {
+    val res_aux: res[u64, Fail] = aux_address(img);
+    if (sel res_aux.err) { ret err[Fail].err{res_aux.err}; }
+    var k: usize = 0;
+    for (k < vector.length[u64](?p.exits)) {
+        val exit: u64 = p.exits.data[k];
+        k = k + 1;
+        if (exit == 0) { cnt; }
+        val opt_slot_of: opt[*reserve.Slot] = reserve.slot_of(img.reserved, ?slot.AUX_IAT, (k - 1)::u32);
+        if (sel opt_slot_of.none) { ret err[Fail].err{fail.internal("an import takes no auxiliary address slot")}; }
+        val err_out_pushed: err[Fail] = vectors.push[u64](out, res_aux.ok + opt_slot_of.some.offset);
+        if (sel err_out_pushed.err) { ret err[Fail].err{err_out_pushed.err}; }
+        val err_site_pushed: err[Fail] = vectors.push[u64](out, base + p.copy + opt_slot_of.some.offset);
+        if (sel err_site_pushed.err) { ret err[Fail].err{err_site_pushed.err}; }
+    }
+    ret err[Fail].ok{};
+}
+
+# the ARM64EC tables of an image that holds them: the metadata block, the
+# auxiliary import address table, the fast-forward sequences, the import
+# checks and the link's load configuration, and the load configuration
+# directory
+pub fun hybrid_out(b: *Build) err[Fail] {
+    val img:          *Image               = b.img;
+    val opt_anchored: opt[Id[Reservation]] = reserve.anchored(img.reserved, ?METADATA);
+    if (sel opt_anchored.none) { ret err[Fail].ok{}; }
+    var p:                Plan      = init(img);
+    val err_plan:         err[Fail] = plan(img, ?p);
+    var err_hybrid_tiled: err[Fail] = err_plan;
+    if (sel err_plan.ok) { err_hybrid_tiled = hybrid_tiled(b, opt_anchored.some, ?p); }
+    ret fail.kept(err_hybrid_tiled, dnit(?p));
+}
+
+fun hybrid_tiled(b: *Build, t: Id[Reservation], p: *Plan) err[Fail] {
+    val img: *Image = b.img;
+    if (table.at[Reservation](?img.reserved.tables, t).size != p.size) { ret err[Fail].err{fail.internal("the ARM64EC tables are not the size layout left for them")}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(img, t);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    val res_base: res[u64, Fail] = table_address(img, t);
+    if (sel res_base.err) { ret err[Fail].err{res_base.err}; }
+    val res_cells: res[opt[u64], Fail] = anchored_address(img, ?CELLS);
+    if (sel res_cells.err)     { ret err[Fail].err{res_cells.err}; }
+    if (sel res_cells.ok.none) { ret err[Fail].err{fail.internal("the ARM64EC helper cells were never reserved")}; }
+    val res_aux: res[u64, Fail] = aux_address(img);
+    if (sel res_aux.err) { ret err[Fail].err{res_aux.err}; }
+    val res_values: res[Vector[u64], Fail] = aux_values(b, p);
+    if (sel res_values.err) { ret err[Fail].err{res_values.err}; }
+    var vals:              Vector[u64] = res_values.ok;
+    val err_metadata_tile: err[Fail]   = metadata_tile(b, p, res_placed_of.ok, res_base.ok, res_aux.ok, res_cells.ok.some, ?vals);
+    var err_aux_tile:      err[Fail]   = err_metadata_tile;
+    if (sel err_metadata_tile.ok) { err_aux_tile = aux_tile(b, ?vals); }
+    err_aux_tile = fail.kept(err_aux_tile, vectors.dnit[u64](?vals));
+    if (sel err_aux_tile.err) { ret err_aux_tile; }
+    val err_forwards_tile: err[Fail] = forwards_tile(b, p);
+    if (sel err_forwards_tile.err) { ret err_forwards_tile; }
+    val err_checks_tile: err[Fail] = checks_tile(b, p, res_cells.ok.some + CHECK_CELL::u64 * CELL_SIZE);
+    if (sel err_checks_tile.err) { ret err_checks_tile; }
+    ret load_config_laid(b, res_base.ok);
+}
+
+# what each auxiliary import address holds before the loader binds it, by
+# its slot: the address of its import's check where a native caller leaves
+# for the import through an exit thunk, zero otherwise
+fun aux_values(b: *Build, p: *Plan) res[Vector[u64], Fail] {
+    val img:  *Image      = b.img;
+    var out:  Vector[u64] = vector.init[u64](b.a);
+    val size: u64         = aux_size(img);
+    if (size == 0) { ret res[Vector[u64], Fail].ok{out}; }
+    val err_grow: err[Fail] = vectors.grow[u64](?out, (size / CELL_SIZE)::usize);
+    if (sel err_grow.err) {
+        val err_dropped: err[Fail] = vectors.dnit[u64](?out);
+        ret res[Vector[u64], Fail].err{err_grow.err};
+    }
+    var k: usize = 0;
+    for (k < vector.length[u64](?p.exits)) {
+        val exit: u64 = p.exits.data[k];
+        k = k + 1;
+        if (exit == 0) { cnt; }
+        val opt_slot_of: opt[*reserve.Slot] = reserve.slot_of(img.reserved, ?slot.AUX_IAT, (k - 1)::u32);
+        val res_chk:     res[u64, Fail]     = layout.slot_address(img.layout, img.reserved, ?slot.IMPORT_CHECK, (k - 1)::u32);
+        if (sel opt_slot_of.none) {
+            val err_dropped: err[Fail] = vectors.dnit[u64](?out);
+            ret res[Vector[u64], Fail].err{fail.internal("an import takes no auxiliary address")};
+        }
+        if (sel res_chk.err) {
+            val err_dropped: err[Fail] = vectors.dnit[u64](?out);
+            ret res[Vector[u64], Fail].err{res_chk.err};
+        }
+        out.data[(opt_slot_of.some.offset / CELL_SIZE)::usize] = res_chk.ok;
+    }
+    ret res[Vector[u64], Fail].ok{out};
+}
+
+# the metadata, the code map, the entry ranges, the redirections and the
+# copy of the auxiliary import address table, laid at `at`, which lies at
+# `base`
+fun metadata_tile(b: *Build, p: *Plan, at: Placed, base: u64, aux: u64, cells: u64, values: *Vector[u64]) err[Fail] {
+    val img:          *Image         = b.img;
+    val image:        u64            = b.base;
+    val rfe:          Rfe            = rfe_of(img);
+    val res_forwards: res[u64, Fail] = forwards_address(img);
+    if (sel res_forwards.err) { ret err[Fail].err{res_forwards.err}; }
+    var meta: [model.ARM64EC_WORDS]u32;
+    words(p, image, base, aux, rfe.address, rfe.size, cells, ?meta);
+    var out:     Sink      = sink.init(b.a, LITTLE);
+    var err_u32: err[Fail] = err[Fail].ok{};
+    var i:       usize     = 0;
+    for (sel err_u32.ok && i < model.ARM64EC_WORDS) {
+        err_u32 = sink.u32(?out, meta[i]);
+        i       = i + 1;
+    }
+    err_u32 = fail.kept(err_u32, sink.zeros(?out, (p.code_map - sink.len(?out)::u64)::usize));
+    i       = 0;
+    for (sel err_u32.ok && i < vector.length[Range](?p.ranges)) {
+        val r: Range = p.ranges.data[i];
+        err_u32 = sink.u32(?out, ((r.start - image) | r.kind)::u32);
+        err_u32 = fail.kept(err_u32, sink.u32(?out, r.size::u32));
+        i       = i + 1;
+    }
+    val first: u64 = res_forwards.ok;
+    i = 0;
+    for (sel err_u32.ok && i < vector.length[u64](?p.forwards.list)) {
+        val thunk: u64 = first + i::u64 * FORWARD_SIZE - image;
+        err_u32 = sink.u32(?out, thunk::u32);
+        err_u32 = fail.kept(err_u32, sink.u32(?out, (thunk + FORWARD_SIZE)::u32));
+        err_u32 = fail.kept(err_u32, sink.u32(?out, (p.forwards.list.data[i] - image)::u32));
+        i       = i + 1;
+    }
+    i = 0;
+    for (sel err_u32.ok && i < vector.length[u64](?p.forwards.list)) {
+        val thunk: u64 = first + i::u64 * FORWARD_SIZE - image;
+        err_u32 = sink.u32(?out, thunk::u32);
+        err_u32 = fail.kept(err_u32, sink.u32(?out, (p.forwards.list.data[i] - image)::u32));
+        i       = i + 1;
+    }
+    err_u32 = fail.kept(err_u32, sink.zeros(?out, (p.copy - sink.len(?out)::u64)::usize));
+    i       = 0;
+    for (sel err_u32.ok && i < vector.length[u64](values)) {
+        err_u32 = sink.u64(?out, values.data[i]);
+        i       = i + 1;
+    }
+    ret raw_tile(b, ?out, err_u32, at.merged, at.offset, p.size);
+}
+
+# the auxiliary import address table, its slots holding `values`
+fun aux_tile(b: *Build, values: *Vector[u64]) err[Fail] {
+    val img:      *Image               = b.img;
+    val opt_held: opt[Id[Reservation]] = img.reserved.held[slot.AUX_IAT.at::usize];
+    if (sel opt_held.none) { ret err[Fail].ok{}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(img, opt_held.some);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    var out:     Sink      = sink.init(b.a, LITTLE);
+    var err_u64: err[Fail] = err[Fail].ok{};
+    var i:       usize     = 0;
+    for (sel err_u64.ok && i < vector.length[u64](values)) {
+        err_u64 = sink.u64(?out, values.data[i]);
+        i       = i + 1;
+    }
+    ret raw_tile(b, ?out, err_u64, res_placed_of.ok.merged, res_placed_of.ok.offset, aux_size(img));
+}
+
+# a fast-forward sequence per native function an emulated caller enters
+# through one, each jumping to its function
+fun forwards_tile(b: *Build, p: *Plan) err[Fail] {
+    val img:             *Image               = b.img;
+    val opt_measured_of: opt[Id[Reservation]] = measured_of(img, ?FAST_FORWARDS);
+    if (sel opt_measured_of.none) { ret err[Fail].err{fail.internal("the fast-forward sequences were never reserved")}; }
+    val n: usize = vector.length[u64](?p.forwards.list);
+    if (table.at[Reservation](?img.reserved.tables, opt_measured_of.some).size != n::u64 * FORWARD_SIZE) { ret err[Fail].err{fail.internal("the fast-forward sequences are not the size layout left for them")}; }
+    if (n == 0)                                                                                          { ret err[Fail].ok{}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(img, opt_measured_of.some);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    val res_start: res[u64, Fail] = table_address(img, opt_measured_of.some);
+    if (sel res_start.err) { ret err[Fail].err{res_start.err}; }
+    val res_chosen: res[*link_template.Template, Fail] = link_template.chosen(img.templates, ?slot.FAST_FORWARD, img.kind, ?img.settled.traits);
+    if (sel res_chosen.err) { ret err[Fail].err{res_chosen.err}; }
+    var out:       Sink      = sink.init(b.a, LITTLE);
+    var err_zeros: err[Fail] = sink.zeros(?out, (n::u64 * FORWARD_SIZE)::usize);
+    var i:         usize     = 0;
+    for (sel err_zeros.ok && i < n) {
+        val here:  u64                    = res_start.ok + i::u64 * FORWARD_SIZE;
+        var bound: [1]link_template.Bound = [1]link_template.Bound{link_template.Bound{target: ?link_template.DESTINATION, value: p.forwards.list.data[i]}};
+        err_zeros = link_template.emit(img.relocs, res_chosen.ok, ?sink.data(?out)[(i::u64 * FORWARD_SIZE)::usize], here, ?bound[0], 1);
+        i         = i + 1;
+    }
+    ret raw_tile(b, ?out, err_zeros, res_placed_of.ok.merged, res_placed_of.ok.offset, n::u64 * FORWARD_SIZE);
+}
+
+# the import check of each import a native caller leaves for through an
+# exit thunk, which loads the import's address, names the exit thunk and
+# calls the emulator's check through the cell at `check`
+fun checks_tile(b: *Build, p: *Plan, check: u64) err[Fail] {
+    val img:      *Image               = b.img;
+    val opt_held: opt[Id[Reservation]] = img.reserved.held[slot.IMPORT_CHECK.at::usize];
+    if (sel opt_held.none) { ret err[Fail].ok{}; }
+    val rv:            *Reservation      = table.at[Reservation](?img.reserved.tables, opt_held.some);
+    val res_placed_of: res[Placed, Fail] = placed_of(img, opt_held.some);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    val res_start: res[u64, Fail] = table_address(img, opt_held.some);
+    if (sel res_start.err) { ret err[Fail].err{res_start.err}; }
+    val res_chosen: res[*link_template.Template, Fail] = link_template.chosen(img.templates, ?slot.IMPORT_CHECK_CODE, img.kind, ?img.settled.traits);
+    if (sel res_chosen.err) { ret err[Fail].err{res_chosen.err}; }
+    var out:       Sink      = sink.init(b.a, LITTLE);
+    var err_zeros: err[Fail] = sink.zeros(?out, rv.size::usize);
+    var k:         usize     = 0;
+    for (sel err_zeros.ok && k < vector.length[u64](?p.exits)) {
+        val exit: u64 = p.exits.data[k];
+        k = k + 1;
+        if (exit == 0) { cnt; }
+        val res_own:  res[u64, Fail] = layout.slot_address(img.layout, img.reserved, ?slot.IMPORT_CHECK, (k - 1)::u32);
+        val res_cell: res[u64, Fail] = layout.slot_address(img.layout, img.reserved, ?slot.IAT, (k - 1)::u32);
+        if (sel res_own.err) {
+            err_zeros = err[Fail].err{res_own.err};
+            brk;
+        }
+        if (sel res_cell.err) {
+            err_zeros = err[Fail].err{res_cell.err};
+            brk;
+        }
+        var bound: [3]link_template.Bound = [3]link_template.Bound{
+            link_template.Bound{target: ?link_template.SLOT, value: res_cell.ok},
+            link_template.Bound{target: ?link_template.DESTINATION, value: exit},
+            link_template.Bound{target: ?link_template.BINDER, value: check},
+        };
+        err_zeros = link_template.emit(img.relocs, res_chosen.ok, ?sink.data(?out)[(res_own.ok - res_start.ok)::usize], res_own.ok, ?bound[0], 3);
+    }
+    ret raw_tile(b, ?out, err_zeros, res_placed_of.ok.merged, res_placed_of.ok.offset, rv.size);
+}
+
+# the load configuration the link lays, whose metadata pointer holds the
+# metadata at `metadata`, and the directory naming it
+fun load_config_laid(b: *Build, metadata: u64) err[Fail] {
+    val img:          *Image               = b.img;
+    val opt_anchored: opt[Id[Reservation]] = reserve.anchored(img.reserved, ?LOAD_CONFIG);
+    if (sel opt_anchored.none) { ret err[Fail].ok{}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(img, opt_anchored.some);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    val res_start: res[u64, Fail] = table_address(img, opt_anchored.some);
+    if (sel res_start.err) { ret err[Fail].err{res_start.err}; }
+    var out:     Sink      = sink.init(b.a, LITTLE);
+    var err_u32: err[Fail] = sink.u32(?out, LOAD_CONFIG_SIZE::u32);
+    err_u32 = fail.kept(err_u32, sink.zeros(?out, (CHPE_POINTER - 4)::usize));
+    err_u32 = fail.kept(err_u32, sink.u64(?out, metadata));
+    val err_raw_tile: err[Fail] = raw_tile(b, ?out, err_u32, res_placed_of.ok.merged, res_placed_of.ok.offset, LOAD_CONFIG_SIZE);
+    if (sel err_raw_tile.err) { ret err_raw_tile; }
+    val res_rva: res[u32, Fail] = rva_of(b, res_start.ok, "load configuration", 0);
+    if (sel res_rva.err) { ret err[Fail].err{res_rva.err}; }
+    b.dirs[tables.IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG.value::usize] = DataDirectory{rva: res_rva.ok, size: LOAD_CONFIG_SIZE::u32};
+    ret err[Fail].ok{};
 }

@@ -18,6 +18,11 @@
 # ordinal table over the exports found by name, sorted by name as the
 # loader's binary search needs, then each such export's name, the DLL's name
 # and each forwarder's text, each with its NUL.
+#
+# the image reserves the table as .edata at the end of the read-only data, the
+# export directory names it, and the import library a later link binds against
+# the DLL through is its interface file, a short import object per export no
+# PRIVATE leaves out.
 
 use std.collections.sort;
 use std.types.bool.bool;
@@ -42,14 +47,44 @@ use mink.base.fail.Fail;
 use mink.base.fail.Location;
 use mink.base.intern.Interner;
 use mink.base.intern.Name;
+use mink.base.store.Bytes;
 use mink.base.table;
 use mink.base.table.Id;
 use mink.base.vectors;
+use mink.bytes.reader.LITTLE;
+use mink.bytes.sink;
+use mink.bytes.sink.Sink;
+use mink.catalog.output;
+use mink.format.coff.import.implib;
+use coff_import: mink.format.coff.import.import;
+use mink.format.coff.model.model;
 use coff_model: mink.format.coff.model.model;
+use mink.format.coff.model.model.DataDirectory;
+use mink.format.coff.model.model.ExportDirectory;
+use mink.format.coff.model.model.Piece;
+use mink.format.coff.model.tables;
+use coff_pairs: mink.format.coff.pairs;
+use mink.format.pair.Pair;
+use mink.link.coff.build.Build;
+use mink.link.coff.build.forwarded;
+use mink.link.coff.build.machine_of;
+use mink.link.coff.build.measured_of;
+use mink.link.coff.build.placed_of;
+use mink.link.coff.build.raw_tile;
+use mink.link.coff.build.rva_of;
+use mink.link.coff.build.spanned;
+use mink.link.coff.build.tile;
 use mink.link.exporting;
+use link_image: mink.link.image;
+use mink.link.image.Image;
 use mink.link.input;
 use mink.link.input.Input;
 use mink.link.input.Inputs;
+use mink.link.layout;
+use mink.link.layout.Placed;
+use mink.link.reserve;
+use mink.link.reserve.Reservation;
+use mink.link.reserve.Reserved;
 use mink.link.resolve;
 use mink.link.resolve.Binding;
 use mink.link.resolve.Resolved;
@@ -57,6 +92,7 @@ use mink.model.directive;
 use mink.model.object;
 use mink.model.object.Directive;
 use mink.model.object.Object;
+use mink.model.section;
 use mink.model.symbol;
 
 # what an export exports
@@ -374,5 +410,263 @@ fun laid(e: *Exports) err[Fail] {
         }
     }
     e.size = cursor;
+    ret err[Fail].ok{};
+}
+
+# the export table's section, and the alignment of its tables of words
+val EDATA:        str = ".edata";
+val EXPORT_ALIGN: u64 = 4;
+
+# the export table of a DLL whose inputs state exports, measured from them
+pub val EXPORT_TABLE: reserve.Measure = reserve.Measure{name: "export table"};
+
+# reserve .edata, the export table, at the end of the read-only data of an
+# image that exports and whose inputs state exports
+pub fun declare_exports(in: *reserve.In, out: *Reserved) err[Fail] {
+    if (!in.exports || !declared(in.inputs, in.resolved)) { ret err[Fail].ok{}; }
+    val res_declare: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      EDATA,
+        kind:      ?section.RODATA,
+        flags:     section.ALLOC,
+        align:     EXPORT_ALIGN,
+        sizing:    reserve.Sizing.measured{?EXPORT_TABLE},
+        placement: reserve.Placement.region_end{?reserve.CONST_END},
+        limit:     0xffff_ffff,
+        reason:    "the export table passes 4 GiB",
+    });
+    if (sel res_declare.err) { ret err[Fail].err{res_declare.err}; }
+    ret err[Fail].ok{};
+}
+
+# the exports of the image `img`, which is named by the file it is written to
+fun exports_of(img: *Image) res[Exports, Fail] {
+    val res_dll: res[View, Fail] = link_image.file_name(img);
+    if (sel res_dll.err) { ret res[Exports, Fail].err{res_dll.err}; }
+    val res_arch_of: res[*Pair, Fail] = coff_pairs.of(img.target.arch);
+    if (sel res_arch_of.err) { ret res[Exports, Fail].err{res_arch_of.err}; }
+    ret of(img.inputs.a, img.inputs, img.names, img.resolved, res_arch_of.ok.prefix, res_dll.ok);
+}
+
+# the bytes the export table of the image `img` takes
+pub fun export_table(img: *Image) res[u64, Fail] {
+    val res_exports_of: res[Exports, Fail] = exports_of(img);
+    if (sel res_exports_of.err) { ret res[u64, Fail].err{res_exports_of.err}; }
+    var got:     Exports   = res_exports_of.ok;
+    val size:    u64       = got.size;
+    val err_rel: err[Fail] = dnit(?got);
+    if (sel err_rel.err) { ret res[u64, Fail].err{err_rel.err}; }
+    ret res[u64, Fail].ok{size};
+}
+
+# the export table the image reserved, as pieces of .edata, and the export
+# directory naming it, nothing for an image that reserved none
+pub fun exports_out(b: *Build) err[Fail] {
+    val opt_measured_of: opt[Id[Reservation]] = measured_of(b.img, ?EXPORT_TABLE);
+    if (sel opt_measured_of.none) { ret err[Fail].ok{}; }
+    val res_exports_of: res[Exports, Fail] = exports_of(b.img);
+    if (sel res_exports_of.err) { ret err[Fail].err{res_exports_of.err}; }
+    var got:               Exports   = res_exports_of.ok;
+    val err_exports_tiled: err[Fail] = exports_tiled(b, opt_measured_of.some, ?got);
+    val err_rel:           err[Fail] = dnit(?got);
+    if (sel err_exports_tiled.err) { ret err[Fail].err{fail.in_record(err_exports_tiled.err, "export table")}; }
+    if (sel err_rel.err)           { ret err_rel; }
+    ret err[Fail].ok{};
+}
+
+fun exports_tiled(b: *Build, r: Id[Reservation], e: *Exports) err[Fail] {
+    if (table.at[Reservation](?b.img.reserved.tables, r).size != e.size) { ret err[Fail].err{fail.internal("the export table is not the size layout left for it")}; }
+    if (e.size == 0)                                                     { ret err[Fail].ok{}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(b.img, r);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    val res_home: res[u32, Fail] = spanned(b, res_placed_of.ok, e.size, "export table");
+    if (sel res_home.err) { ret err[Fail].err{res_home.err}; }
+    val base: u32 = res_home.ok;
+    b.dirs[tables.IMAGE_DIRECTORY_ENTRY_EXPORT.value::usize] = DataDirectory{rva: res_home.ok, size: e.size::u32};
+    val dir: ExportDirectory = ExportDirectory{
+        name_rva:       base + e.dll_at::u32,
+        ordinal_base:   e.base::u32,
+        address_count:  e.slots,
+        name_count:     e.named,
+        address_rva:    base + e.addresses::u32,
+        name_rva_table: base + e.pointers::u32,
+        ordinal_rva:    base + e.ordinals::u32,
+    };
+    val err_tile: err[Fail] = tile(b, res_placed_of.ok.merged, res_placed_of.ok.offset, model.EXPORT_SIZE, Piece.exports{dir});
+    if (sel err_tile.err) { ret err_tile; }
+    val err_addresses_tile: err[Fail] = addresses_tile(b, e, res_placed_of.ok, base);
+    if (sel err_addresses_tile.err) { ret err_addresses_tile; }
+    val err_name_tables_tile: err[Fail] = name_tables_tile(b, e, res_placed_of.ok, base);
+    if (sel err_name_tables_tile.err) { ret err_name_tables_tile; }
+    ret strings_tile(b, e, res_placed_of.ok);
+}
+
+# the export address table: per ordinal from the lowest, the offset from the
+# image base of what its export exports, or of its forwarder's text in the
+# table at `base`, zero for an ordinal no export takes
+fun addresses_tile(b: *Build, e: *Exports, at: Placed, base: u32) err[Fail] {
+    var words:     Vector[u32] = vector.init[u32](b.a);
+    val err_grow:  err[Fail]   = vectors.grow[u32](?words, e.slots::usize);
+    var err_tiled: err[Fail]   = err[Fail].ok{};
+    if (sel err_grow.err) { err_tiled = err[Fail].err{err_grow.err}; }
+    var i: usize = 0;
+    for (sel err_tiled.ok && i < vector.length[Export](?e.list)) {
+        val x:                *Export        = ?e.list.data[i];
+        val res_exported_rva: res[u32, Fail] = exported_rva(b, x, base);
+        i = i + 1;
+        if (sel res_exported_rva.err) { err_tiled = err[Fail].err{fail.valued(res_exported_rva.err, x.ordinal::i128)}; }
+        or                            { words.data[(x.ordinal - e.base)::usize] = res_exported_rva.ok; }
+    }
+    if (sel err_tiled.err) {
+        val err_dropped: err[Fail] = vectors.dnit[u32](?words);
+        ret err_tiled;
+    }
+    ret tile(b, at.merged, at.offset + e.addresses, e.slots::u64 * 4, Piece.export_words{words});
+}
+
+# the offset from the image base of what the export `x` exports, a
+# forwarder's being that of its text in the table at `base`
+fun exported_rva(b: *Build, x: *Export, base: u32) res[u32, Fail] {
+    val t: Target = x.target;
+    if (sel t.forward) { ret res[u32, Fail].ok{base + x.forward_at::u32}; }
+    val bn:           *Binding = table.at[Binding](?b.img.resolved.bindings, t.bound);
+    val opt_value_of: opt[u64] = layout.value_of(b.img.layout, bn.input, bn.symbol);
+    if (sel opt_value_of.none) { ret res[u32, Fail].err{fail.malformed("an exported definition lies nowhere in the image")}; }
+    val res_forwarded: res[u64, Fail] = forwarded(b, opt_value_of.some);
+    if (sel res_forwarded.err) { ret res[u32, Fail].err{res_forwarded.err}; }
+    ret rva_of(b, res_forwarded.ok, "export", x.ordinal::u64);
+}
+
+# the name pointer table and the ordinal table: per export found by name, in
+# name order, the offset of its name from the image base and its slot in the
+# export address table
+fun name_tables_tile(b: *Build, e: *Exports, at: Placed, base: u32) err[Fail] {
+    if (e.named == 0) { ret err[Fail].ok{}; }
+    var pointers:    Vector[u32] = vector.init[u32](b.a);
+    var slots:       Vector[u16] = vector.init[u16](b.a);
+    var err_reserve: err[Fail]   = vectors.reserve[u32](?pointers, e.named::usize);
+    var i:           usize       = 0;
+    for (sel err_reserve.ok && i < vector.length[Export](?e.list)) {
+        val x: *Export = ?e.list.data[i];
+        i = i + 1;
+        if (x.noname) { cnt; }
+        val err_pointers_pushed: err[Fail] = vectors.push[u32](?pointers, base + x.name_at::u32);
+        if (sel err_pointers_pushed.err) { err_reserve = err[Fail].err{err_pointers_pushed.err}; }
+        or {
+            val err_slots_pushed: err[Fail] = vectors.push[u16](?slots, x.ordinal - e.base);
+            if (sel err_slots_pushed.err) { err_reserve = err[Fail].err{err_slots_pushed.err}; }
+        }
+    }
+    if (sel err_reserve.err) {
+        val err_dropped: err[Fail] = fail.kept(vectors.dnit[u32](?pointers), vectors.dnit[u16](?slots));
+        ret err_reserve;
+    }
+    val err_tile: err[Fail] = tile(b, at.merged, at.offset + e.pointers, e.named::u64 * 4, Piece.export_words{pointers});
+    if (sel err_tile.err) {
+        val err_dropped: err[Fail] = vectors.dnit[u16](?slots);
+        ret err_tile;
+    }
+    ret tile(b, at.merged, at.offset + e.ordinals, e.named::u64 * 2, Piece.ordinals{slots});
+}
+
+# the names of the exports found by name, in name order, the DLL's name and
+# the forwarders' texts, each with its NUL
+fun strings_tile(b: *Build, e: *Exports, at: Placed) err[Fail] {
+    var out:            Sink      = sink.init(b.a, LITTLE);
+    val err_strings_of: err[Fail] = strings_of(e, ?out);
+    ret raw_tile(b, ?out, err_strings_of, at.merged, at.offset + e.names, e.size - e.names);
+}
+
+fun strings_of(e: *Exports, out: *Sink) err[Fail] {
+    var i: usize = 0;
+    for (i < vector.length[Export](?e.list)) {
+        val x: *Export = ?e.list.data[i];
+        i = i + 1;
+        if (x.noname) { cnt; }
+        val err_text_at: err[Fail] = text_at(out, e.names, x.name_at, x.name);
+        if (sel err_text_at.err) { ret err_text_at; }
+    }
+    val err_text_at: err[Fail] = text_at(out, e.names, e.dll_at, e.dll);
+    if (sel err_text_at.err) { ret err_text_at; }
+    i = 0;
+    for (i < vector.length[Export](?e.list)) {
+        val x: *Export = ?e.list.data[i];
+        val t: Target  = x.target;
+        i = i + 1;
+        if (sel t.forward) {
+            val err_text_at: err[Fail] = text_at(out, e.names, x.forward_at, t.forward);
+            if (sel err_text_at.err) { ret err_text_at; }
+        }
+    }
+    ret err[Fail].ok{};
+}
+
+# the text `v` and its NUL into `out`, whose bytes start `start` into the
+# table, at `offset` into it
+fun text_at(out: *Sink, start: u64, offset: u64, v: View) err[Fail] {
+    if (start + sink.len(out)::u64 != offset) { ret err[Fail].err{fail.internal("a text of the export table does not lie where the table was measured to put it")}; }
+    val err_bytes: err[Fail] = sink.bytes(out, v.data, v.len);
+    if (sel err_bytes.err) { ret err_bytes; }
+    ret sink.u8(out, 0);
+}
+
+# the import library of the image `img`, none for an executable whose inputs
+# state no export, as a later link has nothing in it to bind against. a DLL
+# has one even with no export, as a later link names the DLL through it
+pub fun import_library(a: *A.Allocator, img: *Image) res[opt[Sink], Fail] {
+    if (!output.has(img.kind, output.LOADED) && !declared(img.inputs, img.resolved)) { ret res[opt[Sink], Fail].ok{opt[Sink].none{}}; }
+    val res_made: res[Sink, Fail] = library_of(a, img);
+    if (sel res_made.err) { ret res[opt[Sink], Fail].err{res_made.err}; }
+    ret res[opt[Sink], Fail].ok{opt[Sink].some{res_made.ok}};
+}
+
+# the import library of the image `img`: a short import object for each of its
+# exports an import library does not leave out, one found by name naming its
+# hint, its index in the name pointer table, and one found by ordinal alone
+# naming its ordinal
+fun library_of(a: *A.Allocator, img: *Image) res[Sink, Fail] {
+    val res_machine_of: res[u16, Fail] = machine_of(img.target.arch);
+    if (sel res_machine_of.err) { ret res[Sink, Fail].err{res_machine_of.err}; }
+    val res_exports_of: res[Exports, Fail] = exports_of(img);
+    if (sel res_exports_of.err) { ret res[Sink, Fail].err{res_exports_of.err}; }
+    var got:      Exports                    = res_exports_of.ok;
+    var items:    Vector[coff_import.Export] = vector.init[coff_import.Export](a);
+    var res_out:  res[Sink, Fail]            = res[Sink, Fail].err{fail.internal("the import library was not written")};
+    val err_made: err[Fail]                  = library_exports(?got, ?items);
+    if (sel err_made.err) { res_out = res[Sink, Fail].err{err_made.err}; }
+    or {
+        val dll: Bytes = got.dll;
+        res_out = implib.build(a, res_machine_of.ok, dll, items.data, vector.length[coff_import.Export](?items));
+    }
+    val err_rel: err[Fail] = fail.kept(vectors.dnit[coff_import.Export](?items), dnit(?got));
+    if (sel res_out.err) { ret res_out; }
+    if (sel err_rel.err) {
+        var lost:        Sink      = res_out.ok;
+        val err_dropped: err[Fail] = sink.dnit(?lost);
+        ret res[Sink, Fail].err{err_rel.err};
+    }
+    ret res_out;
+}
+
+# the export each export of `e` an import library does not leave out is to
+# an import library, into `out`
+fun library_exports(e: *Exports, out: *Vector[coff_import.Export]) err[Fail] {
+    var i: usize = 0;
+    for (i < vector.length[Export](?e.list)) {
+        val x: *Export = ?e.list.data[i];
+        i = i + 1;
+        if (x.private) { cnt; }
+        var kind: u64 = tables.IMPORT_OBJECT_CODE.value;
+        if (x.data) { kind = tables.IMPORT_OBJECT_DATA.value; }
+        var by:   u64 = tables.IMPORT_OBJECT_NAME.value;
+        var hint: u16 = x.hint;
+        if (x.noname) {
+            by   = tables.IMPORT_OBJECT_ORDINAL.value;
+            hint = x.ordinal;
+        }
+        val err_out_pushed: err[Fail] = vectors.push[coff_import.Export](out, coff_import.Export{
+            name: x.name, ordinal: hint, kind: kind::u16, name_type: by::u16, export_as: opt[Bytes].none{},
+        });
+        if (sel err_out_pushed.err) { ret err[Fail].err{err_out_pushed.err}; }
+    }
     ret err[Fail].ok{};
 }
