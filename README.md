@@ -163,7 +163,12 @@ definition. Each format lowers the intent its own way:
   `/GUARDSYM`, `/THROWINGNEW`, `/EDITANDCONTINUE`), and any other is refused
   by name.
 - **wasm** exports the symbols the directives name by the names they state. A
-  data symbol is exported as an immutable global holding its address.
+  data symbol is exported as an immutable global holding its address. An
+  object's init functions (C constructors) run where the object that starts the
+  program calls `__wasm_call_ctors`, as a C library's start file does. Where
+  nothing in the module calls it, they run at the start of the entry, or in a
+  module with no entry in an exported `_initialize`, which the host calls once
+  before any other export, as WASI's application ABI has it.
 
 A PE DLL also gets its import library. `--interface path` writes it, and a
 later link binds an executable against the DLL through it.

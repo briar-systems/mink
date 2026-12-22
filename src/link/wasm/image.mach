@@ -19,8 +19,13 @@
 # loaded data, the global the thread-local block starts at, and the function
 # that calls the init functions, whose body the writer builds: a call of every
 # init function the image keeps, the lowest priority first and then in input
-# order, and a stub for a weak function nothing defines traps. the exports are
-# the entry and every export directive, and the target features the settled
+# order, and a stub for a weak function nothing defines traps. where nothing
+# the image keeps calls that function, the function a runtime calls first does
+# its work: the entry, or in a module of none `_initialize`, which WASI's
+# application ABI has a runtime call before any other export. the export of
+# that name is then a function of the writer's own, which calls the init
+# functions and goes on to the function the name was of, if any. the exports
+# are the entry and every export directive, and the target features the settled
 # trait. an export names an entry of an index space, so a data symbol is
 # exported as an immutable global of the memory's address type that holds
 # its address, after the globals the image keeps. an import whose signature
@@ -172,6 +177,23 @@ rec Ctor {
     index:    u64;
 }
 
+# the function of the writer's own that runs the init functions and goes on to
+# the function whose export it takes
+# ---
+# name:   the name it is exported by
+# index:  its function index, past every other function
+# type:   the type index of its signature, that of the function it goes on to
+# params: how many values it takes and hands on
+# next:   the index of the function it goes on to, none where it only runs the
+#         init functions
+rec Starter {
+    name:   Bytes;
+    index:  u64;
+    type:   u64;
+    params: u64;
+    next:   opt[u64];
+}
+
 # what the writer keeps while it builds the module from the image
 # ---
 # facts:  per entry of each object the image links, the index of the fact
@@ -188,6 +210,9 @@ rec Ctor {
 # exports:   the exports, in name order, each name once
 # addresses: the address each global a data symbol is exported as holds, in
 #            the order of their indices
+# inits:     the init functions the image keeps, in the order they run
+# starter:   the function that runs them, none where the image keeps none or
+#            already calls the link's own caller of them
 rec Out {
     a:         *A.Allocator;
     img:       *Image;
@@ -206,6 +231,7 @@ rec Out {
     exports:   Vector[Exported];
     addresses: Vector[u64];
     inits:     Vector[Ctor];
+    starter:   opt[Starter];
 }
 
 fun write_image(a: *A.Allocator, img: *Image) res[Sink, Fail] {
@@ -253,6 +279,12 @@ fun built(o: *Out) err[Fail] {
     if (sel err_indexed.err) { ret err_indexed; }
     val err_signatures_built: err[Fail] = signatures(o);
     if (sel err_signatures_built.err) { ret err_signatures_built; }
+    val err_inits_read: err[Fail] = inits_in(o);
+    if (sel err_inits_read.err) { ret err_inits_read; }
+    val err_exports_read: err[Fail] = exports_in(o);
+    if (sel err_exports_read.err) { ret err_exports_read; }
+    val err_started: err[Fail] = started(o);
+    if (sel err_started.err) { ret err_started; }
     val err_types_written: err[Fail] = types_out(o);
     if (sel err_types_written.err) { ret err_types_written; }
     val err_imports_written: err[Fail] = imports_out(o);
@@ -263,8 +295,6 @@ fun built(o: *Out) err[Fail] {
     if (sel err_tables_written.err) { ret err_tables_written; }
     val err_memories_written: err[Fail] = memories_out(o);
     if (sel err_memories_written.err) { ret err_memories_written; }
-    val err_exports_read: err[Fail] = exports_in(o);
-    if (sel err_exports_read.err) { ret err_exports_read; }
     val err_globals_written: err[Fail] = globals_out(o);
     if (sel err_globals_written.err) { ret err_globals_written; }
     val err_exports_written: err[Fail] = exports_out(o);
@@ -738,6 +768,10 @@ fun functions_out(o: *Out) err[Fail] {
         if (sel res_type_index.err) { ret err[Fail].err{res_type_index.err}; }
         val err_functions_pushed: err[Fail] = vectors.push[Leb](?m.functions, leb_of(res_type_index.ok));
         if (sel err_functions_pushed.err) { ret err[Fail].err{err_functions_pushed.err}; }
+    }
+    if (sel o.starter.some) {
+        val err_functions_pushed: err[Fail] = vectors.push[Leb](?m.functions, leb_of(o.starter.some.type));
+        if (sel err_functions_pushed.err) { ret err_functions_pushed; }
     }
     val count: usize = vector.length[Leb](?m.functions) - first;
     if (count == 0) { ret err[Fail].ok{}; }
@@ -1316,7 +1350,7 @@ fun by_priority(a: *Ctor, b: *Ctor) i64 {
 
 # every init function the image keeps, in the order they run, refused for
 # one that takes or returns a value
-fun ctors(o: *Out) err[Fail] {
+fun inits_in(o: *Out) err[Fail] {
     var i: usize = 0;
     for (i < input.count(o.img.inputs)) {
         val id: Id[Input] = table.nth[Input](i);
@@ -1349,18 +1383,133 @@ fun ctors(o: *Out) err[Fail] {
     ret err[Fail].ok{};
 }
 
-# the body of the function that calls the init functions: no locals, a call
-# of each in order, and the end
-fun ctors_body(o: *Out) res[Held, Fail] {
-    val err_ctors: err[Fail] = ctors(o);
-    if (sel err_ctors.err) { ret res[Held, Fail].err{err_ctors.err}; }
+# the name a runtime calls a module of no entry's first function by ("WASI
+# Application ABI", current unstable ABI)
+val INITIALIZE: str = "_initialize";
+
+# the opcode that reads a parameter
+val LOCAL_GET: u8 = 0x20;
+
+# whether the function `x` is the link's own caller of the init functions and
+# something calls it: the host, by an export, or code or data the image keeps.
+# debugging information describes a function and calls none
+fun calls_inits(o: *Out, x: *Index) bool {
+    var i: usize = 0;
+    for (i < vector.length[Exported](?o.exports)) {
+        val e: *Exported = ?o.exports.data[i];
+        i = i + 1;
+        if (e.kind == tables.WASM_EXTERNAL_FUNCTION.value::u8 && e.index == x.index) { ret true; }
+    }
+
+    i = 0;
+    for (i < input.count(o.img.inputs)) {
+        val id: Id[Input] = table.nth[Input](i);
+        val ob: *Object   = linked(o, id);
+        i = i + 1;
+        if (ob == nil) { cnt; }
+        var k: usize = 0;
+        for (k < table.count[object.Reloc](?ob.relocs)) {
+            val r: *object.Reloc = table.at[object.Reloc](?ob.relocs, table.nth[object.Reloc](k));
+            k = k + 1;
+            if (!sel r.target.symbol) { cnt; }
+            val opt_named: opt[*Index] = assign.symbol_index(o.img.assigned, id, r.target.symbol);
+            if (sel opt_named.none)                                                 { cnt; }
+            if (opt_named.some.space != x.space || opt_named.some.index != x.index) { cnt; }
+            if (section.describes(object.section_at(ob, r.section).kind))           { cnt; }
+            val opt_landing: opt[Id[Landing]] = layout.landing_of(o.img.layout, Ref{input: id, section: r.section});
+            if (sel opt_landing.some) { ret true; }
+        }
+    }
+    ret false;
+}
+
+# the function the index `at` of the image is, none past the last, and in
+# `count` how many functions the image has
+fun function_at(o: *Out, at: u64, count: *u64) opt[*Index] {
+    var opt_found: opt[*Index] = opt[*Index].none{};
+    var i:         usize       = 0;
+    for (i < table.count[Index](?o.img.assigned.indexes)) {
+        val x: *Index = table.at[Index](?o.img.assigned.indexes, table.nth[Index](i));
+        i = i + 1;
+        if (x.space != ?space.FUNCTIONS) { cnt; }
+        if (x.index == at)               { opt_found = opt[*Index].some{x}; }
+        @count = @count + 1;
+    }
+    ret opt_found;
+}
+
+# make the function that runs the init functions, where the image keeps some
+# and nothing in it calls the link's own caller of them, and export it by the
+# name a runtime calls first. it takes the place of the export of that name,
+# whose function it goes on to, and any other export of that function stays as
+# it is, as the init functions run once
+fun started(o: *Out) err[Fail] {
+    if (vector.length[Ctor](?o.inits) == 0) { ret err[Fail].ok{}; }
+    if (sel o.ctors.some) {
+        val opt_own: opt[*Index] = assign.index_of(o.img.assigned, o.ctors.some.input, o.ctors.some.entry);
+        if (sel opt_own.some && calls_inits(o, opt_own.some)) { ret err[Fail].ok{}; }
+    }
+
+    var name:  str          = INITIALIZE;
+    val entry: *image.Entry = ?o.img.entry;
+    if (sel entry.symbol) { name = entry.symbol.name; }
+    var made: Exported = Exported{name: Bytes{data: name::*u8, len: str_len(name)}, kind: tables.WASM_EXTERNAL_FUNCTION.value::u8, address: opt[u64].none{}};
+    var at:   usize    = 0;
+    for (at < vector.length[Exported](?o.exports) && by_export_name(?o.exports.data[at], ?made) < 0) { at = at + 1; }
+    val stands: bool = at < vector.length[Exported](?o.exports) && by_export_name(?o.exports.data[at], ?made) == 0;
+
+    # it is a function as the one it goes on to, or as an init function is
+    val first: *Ctor    = ?o.inits.data[0];
+    var like:  u64      = first.index;
+    var next:  opt[u64] = opt[u64].none{};
+    if (stands) {
+        val held: *Exported = ?o.exports.data[at];
+        if (held.kind != made.kind) { ret err[Fail].err{fail.about(fail.unsupported("the init functions run at the export {}, which is no function"), name)}; }
+        like = held.index;
+        next = opt[u64].some{held.index};
+    }
+    val opt_like: opt[*Index] = function_at(o, like, ?made.index);
+    if (sel opt_like.none) { ret err[Fail].err{fail.about(fail.internal("no function of the image has the index the export {} names"), name)}; }
+    val x:        *Index         = opt_like.some;
+    val e:        *Entry         = entry_at(o, x);
+    val res_type: res[u64, Fail] = type_index(o, x.input, e);
+    if (sel res_type.err) { ret err[Fail].err{res_type.err}; }
+    val res_arity: res[wasm_types.Arity, Fail] = arity_of(input.object_of(o.img.inputs, x.input), e);
+    if (sel res_arity.err) { ret err[Fail].err{in_file(o, x.input, res_arity.err)}; }
+
+    o.starter = opt[Starter].some{Starter{name: made.name, index: made.index, type: res_type.ok, params: res_arity.ok.params, next: next}};
+    if (stands) {
+        o.exports.data[at].index = made.index;
+        ret err[Fail].ok{};
+    }
+    ret vectors.insert[Exported](?o.exports, at, made);
+}
+
+# the body of a function that calls the init functions: no locals, a call of
+# each in order, what the starter `s` hands on to the function it goes on to
+# and the call of it, and the end
+# ---
+# o: the writer's state, its init functions read
+# s: the starter whose body it is, nil for the link's own caller
+fun inits_body(o: *Out, s: *Starter) res[Held, Fail] {
     var out:    Sink      = sink.init(o.a, LITTLE);
     var err_u8: err[Fail] = sink.u8(?out, 0);
     var i:      usize     = 0;
     for (i < vector.length[Ctor](?o.inits)) {
-        err_u8 = fail.kept(err_u8, sink.u8(?out, tables.WASM_OPCODE_CALL.value::u8));
-        err_u8 = fail.kept(err_u8, write.leb(?out, o.inits.data[i].index, model.SHORTEST));
+        err_u8 = fail.kept(err_u8, call(?out, o.inits.data[i].index));
         i      = i + 1;
+    }
+    if (s != nil) {
+        val next: opt[u64] = s.next;
+        if (sel next.some) {
+            var k: u64 = 0;
+            for (k < s.params) {
+                err_u8 = fail.kept(err_u8, sink.u8(?out, LOCAL_GET));
+                err_u8 = fail.kept(err_u8, write.leb(?out, k, model.SHORTEST));
+                k      = k + 1;
+            }
+            err_u8 = fail.kept(err_u8, call(?out, next.some));
+        }
     }
     err_u8 = fail.kept(err_u8, sink.u8(?out, tables.WASM_OPCODE_END.value::u8));
     var res_own: res[Held, Fail] = res[Held, Fail].err{fail.internal("the body was not written")};
@@ -1369,6 +1518,12 @@ fun ctors_body(o: *Out) res[Held, Fail] {
     if (sel err_u8.err)   { ret res[Held, Fail].err{err_u8.err}; }
     if (sel err_gone.err) { ret res[Held, Fail].err{err_gone.err}; }
     ret res_own;
+}
+
+# a call of the function of index `f`
+fun call(out: *Sink, f: u64) err[Fail] {
+    val err_opcode: err[Fail] = sink.u8(out, tables.WASM_OPCODE_CALL.value::u8);
+    ret fail.kept(err_opcode, write.leb(out, f, model.SHORTEST));
 }
 
 # the relocated bytes of the function entry `e` at `x`, its section as the
@@ -1394,7 +1549,7 @@ val STUB_LEN: usize        = 3;
 val STUB:     [STUB_LEN]u8 = [STUB_LEN]u8{0, 0, 0x0b};
 
 # the code section: every function's body, the link's own function that
-# calls the init functions and the stubs built here
+# calls the init functions and the stubs built here, and the starter's last
 fun code_out(o: *Out) err[Fail] {
     val m:     *Module = o.m;
     val first: usize   = vector.length[Function](?m.code);
@@ -1409,7 +1564,7 @@ fun code_out(o: *Out) err[Fail] {
         val e:       *Entry          = entry_at(o, x);
         var res_own: res[Held, Fail] = res[Held, Fail].err{fail.internal("the body was not written")};
         if (x.stub)          { res_own = own(o, Bytes{data: ?STUB[0], len: STUB_LEN}); }
-        or (is(?o.ctors, x)) { res_own = ctors_body(o); }
+        or (is(?o.ctors, x)) { res_own = inits_body(o, nil); }
         or {
             val res_body_of: res[Bytes, Fail] = body_of(o, x, e);
             if (sel res_body_of.err) { ret err[Fail].err{res_body_of.err}; }
@@ -1420,6 +1575,12 @@ fun code_out(o: *Out) err[Fail] {
         if (sel res_own.err) { ret err[Fail].err{res_own.err}; }
         val err_code_pushed: err[Fail] = vectors.push[Function](?m.code, Function{width: model.SHORTEST, body: res_own.ok});
         if (sel err_code_pushed.err) { ret err[Fail].err{err_code_pushed.err}; }
+    }
+    if (sel o.starter.some) {
+        val res_body: res[Held, Fail] = inits_body(o, ?o.starter.some);
+        if (sel res_body.err) { ret err[Fail].err{res_body.err}; }
+        val err_code_pushed: err[Fail] = vectors.push[Function](?m.code, Function{width: model.SHORTEST, body: res_body.ok});
+        if (sel err_code_pushed.err) { ret err_code_pushed; }
     }
     val count: usize = vector.length[Function](?m.code) - first;
     if (count == 0) { ret err[Fail].ok{}; }
