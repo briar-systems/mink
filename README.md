@@ -168,6 +168,11 @@ definition. Each format lowers the intent its own way:
 A PE DLL also gets its import library. `--interface path` writes it, and a
 later link binds an executable against the DLL through it.
 
+A Mach-O dylib or text stub a link takes is read for the link's platform and
+`--sys-version`: its `$ld$` names move a symbol or the whole library to another
+install name, restate its compatibility version, and hide, add or weaken an
+export. None of those names is a symbol of the library.
+
 A shared library uses initial-exec thread-locals only. A general-dynamic,
 local-dynamic or descriptor reference is refused naming the site. A library
 with an initial-exec slot needs static TLS space, so `dlopen` can fail once
