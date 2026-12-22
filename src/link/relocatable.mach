@@ -6,7 +6,10 @@
 # builds it the one way. each kept section of each object input joins the
 # output section of its name, kind, flags, element size, priority,
 # disposition and the local facts that name it, in input order, padded to its
-# alignment. a member of a group and a section that depends on another stay
+# alignment. where the later link may delete bytes of what joined before it,
+# as a RISC-V linker relaxes code, the padding is the most that alignment can
+# take, filler the record before it states, which that link cuts down to what
+# the moved place needs. a member of a group and a section that depends on another stay
 # sections of their own, as the later link still chooses among group copies
 # and drops a dependent with its section. a group is kept only where
 # resolution kept its copy. a section the link reads rather than places, as
@@ -83,6 +86,7 @@ use mink.format.contract;
 use mink.format.contract.Model;
 use mink.format.registry;
 use mink.link.collect;
+use mink.link.form;
 use mink.link.image;
 use mink.link.image.Image;
 use mink.link.image.Interfacer;
@@ -116,6 +120,7 @@ use mink.model.object.Section;
 use mink.model.object.Symbol;
 use mink.model.object.Target;
 use mink.model.object.Version;
+use mink.model.reloc;
 use mink.model.section;
 use mink.model.symbol;
 use mink.reloc.compute;
@@ -132,11 +137,14 @@ pub val WRITER: Writer = Writer{kinds: ?KINDS[0], kind_count: 1, compresses: fal
 # out:    the output section's index plus one, zero for one the output leaves
 #         out
 # offset: where it starts in the output section
+# pad:    the bytes of filler before it a record is still to state, zero for
+#         none
 # first:  where its byte ranges collection dropped start in `cuts`
 # count:  how many it has, ascending by offset
 rec Landing {
     out:    u32;
     offset: u64;
+    pad:    u64;
     first:  u32;
     count:  u32;
 }
@@ -186,6 +194,7 @@ rec Key {
 # symbol:  its section symbol's index plus one, zero while it has none
 # next:    the next output section whose key digests alike, its index plus
 #          one, zero for none
+# resizes: the later link may delete bytes of a section it holds
 rec Made {
     key:     Key;
     align:   u64;
@@ -195,6 +204,7 @@ rec Made {
     section: Id[Section];
     symbol:  u32;
     next:    u32;
+    resizes: bool;
 }
 
 # what an input symbol is in the output
@@ -219,12 +229,12 @@ rec Source {
 # a relocation as it is being kept
 # ---
 # reloc: the record
-# from:  its index in its input
+# from:  its index in its input, none for one the writer makes
 # dead:  its target lies in a section the output leaves out
 # drop:  it is left out
 rec Kept {
     reloc: Reloc;
-    from:  u32;
+    from:  opt[u32];
     dead:  bool;
     drop:  bool;
 }
@@ -238,6 +248,7 @@ rec Context {
     cuts:      Vector[collect.Range];
     dropped:   Vector[collect.Range];
     kept:      Vector[bool];
+    resizes:   Vector[bool];
     made:      Vector[Made];
     digests:   Map[u64, u32];
     said:      Vector[Said];
@@ -267,6 +278,7 @@ fun write(a: *A.Allocator, img: *Image) res[Sink, Fail] {
         cuts:      vector.init[collect.Range](a),
         dropped:   vector.init[collect.Range](a),
         kept:      vector.init[bool](a),
+        resizes:   vector.init[bool](a),
         made:      vector.init[Made](a),
         digests:   map.init[u64, u32](a),
         said:      vector.init[Said](a),
@@ -324,6 +336,7 @@ fun context_dnit(c: *Context) err[Fail] {
     val err_digests: err[A.Error] = map.dnit[u64, u32](?c.digests);
     if (sel err_digests.err) { first = fail.kept(first, err[Fail].err{fail.refused(err_digests.err)}); }
     first = fail.kept(first, vectors.dnit[bool](?c.kept));
+    first = fail.kept(first, vectors.dnit[bool](?c.resizes));
     first = fail.kept(first, vectors.dnit[Made](?c.made));
     first = fail.kept(first, vectors.dnit[Said](?c.said));
     first = fail.kept(first, vectors.dnit[Said](?c.scratch));
@@ -469,6 +482,8 @@ fun kept_sections(c: *Context) err[Fail] {
     }
     val err_kept: err[Fail] = vectors.grow[bool](?c.kept, sections::usize);
     if (sel err_kept.err) { ret err_kept; }
+    val err_resizes: err[Fail] = vectors.grow[bool](?c.resizes, sections::usize);
+    if (sel err_resizes.err) { ret err_resizes; }
     val err_landings: err[Fail] = vectors.grow[Landing](?c.landings, sections::usize);
     if (sel err_landings.err) { ret err_landings; }
     val err_mapped: err[Fail] = vectors.grow[Mapped](?c.mapped, symbols::usize);
@@ -653,7 +668,43 @@ fun digest_of(c: *Context, key: *Key) u64 {
     ret h;
 }
 
+# mark the sections of input `i`, the object `o`, the later link may delete
+# bytes of
+fun resizing(c: *Context, i: usize, o: *Object) err[Fail] {
+    var k: usize = 0;
+    for (k < table.count[Reloc](?o.relocs)) {
+        val r: *Reloc = table.at[Reloc](?o.relocs, table.nth[Reloc](k));
+        k = k + 1;
+        if (!reloc.has(r.kind, reloc.RESIZES))                           { cnt; }
+        if (r.section.index::usize >= table.count[Section](?o.sections)) { ret err[Fail].err{fail.in_indexed(fail.malformed("a relocation patches a section the object does not hold"), "relocation", (k - 1)::u64)}; }
+        c.resizes.data[c.starts.data[i]::usize + r.section.index::usize] = true;
+    }
+    ret err[Fail].ok{};
+}
+
+# append to `made`, which the later link may delete bytes of, the filler that
+# brings what joins it to `align` wherever that link moves it, its length: the
+# alignment less the least instruction, past the first place one may start.
+# none is needed for an alignment every instruction has
+fun padded(c: *Context, made: *Made, align: u64) res[u64, Fail] {
+    val opt_padding: opt[row.Padding] = row.padding(c.img.relocs);
+    if (sel opt_padding.none) { ret res[u64, Fail].err{fail.internal("a format whose linker resizes code states no padding of an alignment")}; }
+    var p:         row.Padding = opt_padding.some;
+    val least:     u64         = form.least(?p.pad, ?c.img.settled.traits);
+    val start:     u64         = align_up(made.size, least);
+    val err_grown: err[Fail]   = vectors.grow[u8](?made.bytes, (start - made.size)::usize);
+    if (sel err_grown.err) { ret res[u64, Fail].err{err_grown.err}; }
+    made.size = start;
+    if (align <= least) { ret res[u64, Fail].ok{0}; }
+    val err_filled: err[Fail] = form.filled(?made.bytes, ?p.pad, align - least);
+    if (sel err_filled.err) { ret res[u64, Fail].err{err_filled.err}; }
+    made.size = start + align - least;
+    ret res[u64, Fail].ok{align - least};
+}
+
 fun landed_input(c: *Context, i: usize, o: *Object, cursor: *usize) err[Fail] {
+    val err_resizing: err[Fail] = resizing(c, i, o);
+    if (sel err_resizing.err) { ret err_resizing; }
     var k: usize = 0;
     for (k < table.count[Section](?o.sections)) {
         val at: Id[Section] = table.nth[Section](k);
@@ -708,8 +759,15 @@ fun landed_input(c: *Context, i: usize, o: *Object, cursor: *usize) err[Fail] {
         val count:  u32   = vector.length[collect.Range](?c.cuts)::u32 - first;
         val made:   *Made = ?c.made.data[found];
         val align:  u64   = s.align;
-        val offset: u64   = align_up(made.size, align);
-        val size:   u64   = object.size_of(o, s);
+        var filler: u64   = 0;
+        if (made.resizes) {
+            val res_filler: res[u64, Fail] = padded(c, made, align);
+            if (sel res_filler.err) { ret err[Fail].err{res_filler.err}; }
+            filler = res_filler.ok;
+        }
+        var offset: u64 = made.size;
+        if (!made.resizes) { offset = align_up(made.size, align); }
+        val size: u64 = object.size_of(o, s);
         if (align > made.align) { made.align = align; }
         if (section.has(s.kind, section.BITS)) {
             val pad:     usize     = (offset - made.size)::usize;
@@ -733,8 +791,10 @@ fun landed_input(c: *Context, i: usize, o: *Object, cursor: *usize) err[Fail] {
                 }
             }
         }
-        made.size                                                  = offset + size - cut;
-        c.landings.data[c.starts.data[i]::usize + at.index::usize] = Landing{out: found::u32 + 1, offset: offset, first: first, count: count};
+        val slot: usize = c.starts.data[i]::usize + at.index::usize;
+        made.size             = offset + size - cut;
+        made.resizes          = made.resizes || c.resizes.data[slot];
+        c.landings.data[slot] = Landing{out: found::u32 + 1, offset: offset, pad: filler, first: first, count: count};
     }
     ret err[Fail].ok{};
 }
@@ -1201,7 +1261,7 @@ fun moved(c: *Context, i: usize, f: *Fact, n: merge.Names) res[opt[u64], Fail] {
 }
 
 # every relocation of an included section, against the output's sections and
-# symbols
+# symbols, the filler a section landed past stated ahead of its own
 fun relocations(c: *Context) err[Fail] {
     var i: usize = 0;
     for (i < input.count(c.img.inputs)) {
@@ -1223,7 +1283,9 @@ fun relocations_of(c: *Context, i: usize, o: *Object) err[Fail] {
         val opt_at: opt[Place] = placed(c, i, r.section, r.offset);
         k = k + 1;
         if (sel opt_at.none) { cnt; }
-        var kept: Kept = Kept{reloc: @r, from: (k - 1)::u32, dead: false, drop: false};
+        val err_aligned: err[Fail] = aligned(c, i, r.section);
+        if (sel err_aligned.err) { ret err_aligned; }
+        var kept: Kept = Kept{reloc: @r, from: opt[u32].some{(k - 1)::u32}, dead: false, drop: false};
         kept.reloc.section = opt_at.some.section;
         kept.reloc.offset  = opt_at.some.offset;
         if (sel r.target.symbol) {
@@ -1261,6 +1323,12 @@ fun relocations_of(c: *Context, i: usize, o: *Object) err[Fail] {
         val err_pushed: err[Fail] = vectors.push[Kept](?c.relocs, kept);
         if (sel err_pushed.err) { ret err_pushed; }
     }
+    k = 0;
+    for (k < table.count[Section](?o.sections)) {
+        val err_aligned: err[Fail] = aligned(c, i, table.nth[Section](k));
+        if (sel err_aligned.err) { ret err_aligned; }
+        k = k + 1;
+    }
     val err_dead: err[Fail] = dead(c, i, o);
     if (sel err_dead.err) { ret err_dead; }
     var m: usize = 0;
@@ -1269,10 +1337,22 @@ fun relocations_of(c: *Context, i: usize, o: *Object) err[Fail] {
         m = m + 1;
         if (kept.drop) { cnt; }
         val res_added: res[Id[Reloc], Fail] = object.add_reloc(c.out, kept.reloc);
-        if (sel res_added.err) { ret err[Fail].err{res_added.err}; }
-        c.relmap.data[c.relstarts.data[i]::usize + kept.from::usize] = res_added.ok.index + 1;
+        if (sel res_added.err)  { ret err[Fail].err{res_added.err}; }
+        if (sel kept.from.some) { c.relmap.data[c.relstarts.data[i]::usize + kept.from.some::usize] = res_added.ok.index + 1; }
     }
     ret err[Fail].ok{};
+}
+
+# keep the record that states the filler the section `at` of input `i` landed
+# past, once, none for a section that landed past none
+fun aligned(c: *Context, i: usize, at: Id[Section]) err[Fail] {
+    val l: *Landing = ?c.landings.data[c.starts.data[i]::usize + at.index::usize];
+    if (l.pad == 0) { ret err[Fail].ok{}; }
+    val opt_padding: opt[row.Padding] = row.padding(c.img.relocs);
+    if (sel opt_padding.none) { ret err[Fail].err{fail.internal("a section landed past filler no record states")}; }
+    val r: Reloc = Reloc{section: table.nth[Section]((l.out - 1)::usize), offset: l.offset - l.pad, kind: opt_padding.some.kind, target: Target.none{}, addend: l.pad::i64};
+    l.pad = 0;
+    ret vectors.push[Kept](?c.relocs, Kept{reloc: r, from: opt[u32].none{}, dead: false, drop: false});
 }
 
 # the addend of a relocation naming `m` with `addend`, none for a target the
