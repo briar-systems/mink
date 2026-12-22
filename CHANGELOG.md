@@ -9,6 +9,16 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.11] - 2026-12-22
+
+### Fixed
+
+- `mink dump` of any PE file crashed in the released x86-64 programs of 0.10.9 and 0.10.10. The mach that built them miscompiled a reloaded 32-bit value (briar-systems/mirl#1456). This release is built with mach 8.20.3, and its source is otherwise unchanged. A mink built from source with mach 8.18.0 to 8.20.2 at release has the same fault.
+
+### Changed
+
+- CI builds each target once and runs the unit tests and the built program on every host, and a release publishes the files the hosts tested (#876).
+
 ## [0.10.10] - 2026-12-21
 
 ### Fixed

@@ -42,7 +42,13 @@ mach fmt --check .
 The tree is canonical: `mach fmt .` must leave it unchanged before a pull
 request is opened. mink implements the format specifications and expects
 producers to follow them, and matching another toolchain's output is never a
-goal. CI builds every artifact for linux-x86_64.
+goal.
+
+CI builds every target once, on linux, then runs the unit tests and the built
+program on each host it tests: the program links itself again for every target
+and dumps every file of the release, and all hosts must write the same bytes.
+A pull request tests linux-x86_64. A release tests every host, and publishes
+the very files they ran.
 
 
 ## Branching
@@ -77,7 +83,8 @@ no scope, and a release commit is `chore(release): <version>`.
   commits when a release is cut.
 - Say briefly what changed and which checks you ran. Every pull request runs
   CI on linux. To test a windows or darwin change before it merges, dispatch
-  CI on the branch with `-f runners='["macos-15"]'` or another runner.
+  CI on the branch, which tests every host unless `-f hosts=linux` says
+  otherwise.
 - Squash merge, so the pull request title is the conventional commit and its
   body the explanation.
 
