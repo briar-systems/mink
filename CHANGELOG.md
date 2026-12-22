@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.10.10] - 2026-12-21
+
+### Fixed
+
+- COFF: an arm64 image using an imported function as a value failed to link with "an absolute reference narrower than an address cannot be made position independent". The page offset its `add` takes doesn't move with the image, so it now binds to the import's thunk, as the `adrp` beside it does (briar-systems/mach#5487).
+
 ## [0.10.9] - 2026-12-18
 
 ### Fixed
