@@ -16,7 +16,7 @@ Nothing in mink assumes its input came from mach.
 mink is a library first. A compiler links through its API in process, and the
 `mink` program is a thin command line over the same API. It reads no
 configuration file: everything a link needs comes from the command line, a
-link plan or the API.
+layout file or the API.
 
 mink is pre-release. The [changelog](CHANGELOG.md) lists what each version
 adds, changes and removes.
