@@ -195,9 +195,11 @@ wasm object carries one line table and no other debug information.
 
 An image carries every DWARF section of its inputs that the link keeps,
 like-named sections concatenated in input order with every relocation applied.
-A relocation into code the link dropped is left as it was, or given the
-tombstone, every bit set, where it writes an absolute address alone, so a
-debugger skips the unit of a dropped item. ELF places them as non-alloc
+A relocation into code the link dropped is left as it was, or given a
+tombstone where it writes an absolute address alone, so a debugger skips what
+describes a dropped item: 1 in the range and location lists of DWARF 4 and
+earlier, every bit set in a wasm function offset, and otherwise 0, or every bit
+set in an image that loads address 0. ELF places them as non-alloc
 sections, wasm as custom sections, Mach-O in a `__DWARF` segment mapped with
 no access, and PE/COFF as discardable sections after the image's data, a name
 longer than eight bytes held in the string table. A PE image leaves CodeView
