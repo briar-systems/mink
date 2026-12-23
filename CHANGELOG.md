@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-22
+
+### Changed
+
+- The released programs are built with mach 8.24.0. The source is that of 0.11.0.
+
 ## [0.11.0] - 2026-12-22
 
 mink 0.11.0 comes out of a review of the whole linker and object library. It fixes many links that failed or produced wrong images, mostly in Mach-O, COFF, RISC-V and wasm, and it moves to std 11. The library's API changes in the places listed first, and some links that used to succeed are now refused. `mach` stays `^8`.
