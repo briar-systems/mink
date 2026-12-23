@@ -64,7 +64,6 @@ use mink.base.table.Id;
 use mink.base.table.Table;
 use mink.base.vectors;
 use mink.catalog.arch.Arch;
-use mink.catalog.kind;
 use mink.catalog.os.Host;
 use mink.catalog.output;
 use mink.catalog.output.Kind;
@@ -72,6 +71,7 @@ use mink.catalog.slot.SlotRole;
 use mink.catalog.trait.Trait;
 use format_layout: mink.format.layout;
 use mink.format.layout.Class;
+use mink.format.layout.Gather;
 use mink.format.layout.Joined;
 use mink.format.layout.Load;
 use mink.format.layout.Rules;
@@ -429,11 +429,15 @@ pub rec Tls {
 # offset:  where in it
 # address: its address
 # file:    its offset in the file
+# room:    the bytes from it to the end of what landed there: the input
+#          section or the kept entry of a merged one that holds it, or the
+#          output section for a table or a veneer
 pub rec Position {
     merged:  Id[Merged];
     offset:  u64;
     address: u64;
     file:    u64;
+    room:    u64;
 }
 
 # the one source of every address after layout
@@ -707,25 +711,27 @@ pub fun locate_own(l: *Layout, p: *Pieces, at: Ref, offset: u64) res[opt[Positio
         offset:  in,
         address: m.address + in,
         file:    m.offset + in,
+        room:    g.offset + g.size - in,
     }}};
 }
 
 # where the byte `offset` of the member `m` lands: on the copy kept for it in
 # its group's block, which lands where the group's holder does
 fun kept_at(l: *Layout, p: *Pieces, m: Id[pieces.Member], offset: u64) res[opt[Position], Fail] {
-    val res_place: res[opt[u64], Fail] = pieces.place_of(p, m, offset);
+    val res_place: res[opt[pieces.Kept], Fail] = pieces.kept_of(p, m, offset);
     if (sel res_place.err)     { ret res[opt[Position], Fail].err{res_place.err}; }
     if (sel res_place.ok.none) { ret res[opt[Position], Fail].ok{opt[Position].none{}}; }
     val opt_hold: opt[Id[Landing]] = landing_of(l, pieces.group_of(p, m).holder);
     if (sel opt_hold.none) { ret res[opt[Position], Fail].err{fail.internal("the holder of a merged block did not land")}; }
     val g:  *Landing = table.at[Landing](?l.landings, opt_hold.some);
     val mg: *Merged  = table.at[Merged](?l.merged, g.merged);
-    val in: u64      = g.offset + res_place.ok.some;
+    val in: u64      = g.offset + res_place.ok.some.place;
     ret res[opt[Position], Fail].ok{opt[Position].some{Position{
         merged:  g.merged,
         offset:  in,
         address: mg.address + in,
         file:    mg.offset + in,
+        room:    res_place.ok.some.room,
     }}};
 }
 
@@ -909,12 +915,18 @@ fun split(r: *Rules, name: *u8, n: usize) Split {
     ret Split{len: n, key: nil, key_len: 0};
 }
 
-# the output section a section is laid into, in the link's names, and the key
-# that orders it there, nil where none does
+# the output section a section is laid into
+# ---
+# name:    its name, in the link's names
+# key:     the key that orders the section there, nil where none does
+# key_len: its bytes
+# gather:  the place of the row of the rules' gathers that lays it there, plus
+#          one, zero where its own name does
 pub rec Named {
     name:    Id[Name];
     key:     *u8;
     key_len: usize;
+    gather:  usize;
 }
 
 # the output section the section `s` of `o` is laid into under the rules `r`
@@ -928,6 +940,12 @@ pub fun named(names: *Interner, r: *Rules, link: *Arch, o: *Object, s: *Section)
         val res_moved: res[Id[Name], Fail] = intern.intern_str(names, opt_away.some);
         if (sel res_moved.err) { ret res[Named, Fail].err{res_moved.err}; }
         ret res[Named, Fail].ok{Named{name: res_moved.ok, key: sp.key, key_len: sp.key_len}};
+    }
+    val gather: usize = format_layout.gather_of(r, res_section_name.ok);
+    if (gather != 0) {
+        val res_into: res[Id[Name], Fail] = intern.intern_str(names, r.gathers[gather - 1].into);
+        if (sel res_into.err) { ret res[Named, Fail].err{res_into.err}; }
+        ret res[Named, Fail].ok{Named{name: res_into.ok, key: sp.key, key_len: sp.key_len, gather: gather}};
     }
     val res_output_name: res[Id[Name], Fail] = output_name(names, r, o, s, res_section_name.ok.data::*u8, sp.len);
     if (sel res_output_name.err) { ret res[Named, Fail].err{res_output_name.err}; }
@@ -1060,9 +1078,11 @@ fun join(m: *Merged, flags: section.Flags, entsize: u64) {
 # it taking nothing, and no dropped range cuts a member, whose pieces the
 # merge phase already left out
 fun merge(p: *Pass) err[Fail] {
-    val in: *In     = p.in;
-    val l:  *Layout = p.l;
-    var i:  usize   = 0;
+    val in:          *In       = p.in;
+    val l:           *Layout   = p.l;
+    val err_reserve: err[Fail] = vectors.reserve[u32](?l.slots, input.totals(in.inputs).sections);
+    if (sel err_reserve.err) { ret err_reserve; }
+    var i: usize = 0;
     for (i < input.count(in.inputs)) {
         val err_firsts_pushed: err[Fail] = vectors.push[u32](?l.firsts, vector.length[u32](?l.slots)::u32);
         if (sel err_firsts_pushed.err) { ret err[Fail].err{err_firsts_pushed.err}; }
@@ -1129,18 +1149,35 @@ fun leads_of(p: *Pass, out: *Vector[u64]) err[Fail] {
 # every surviving input section's landing, and an entry for each that takes
 # a place of its own
 fun landings(p: *Pass, leads: *Vector[u64]) err[Fail] {
-    val in: *In     = p.in;
-    val l:  *Layout = p.l;
-    var k:  usize   = 0;
-    for (k < vector.length[Ref](?in.live.kept)) {
+    val in:   *In     = p.in;
+    val l:    *Layout = p.l;
+    val kept: usize   = vector.length[Ref](?in.live.kept);
+
+    val err_reserve: err[Fail] = table.reserve[Landing](?l.landings, kept);
+    if (sel err_reserve.err) { ret err_reserve; }
+    val err_reserve_entries: err[Fail] = vectors.reserve[Entry](?p.entries, kept);
+    if (sel err_reserve_entries.err) { ret err_reserve_entries; }
+
+    var k: usize = 0;
+    for (k < kept) {
         val at: Ref      = in.live.kept.data[k];
         val o:  *Object  = input.object_of(in.inputs, at.input);
         val s:  *Section = object.section_at(o, at.section);
         k = k + 1;
         val res_named: res[Named, Fail] = named(in.names, in.rules, in.target.arch, o, s);
         if (sel res_named.err) { ret err[Fail].err{res_named.err}; }
-        val jk:            Joined                = format_layout.joined(in.rules, s.kind);
-        val res_merged_of: res[Id[Merged], Fail] = merged_of(l, res_named.ok.name, jk.kind, s.flags, s.entsize);
+        var kind:  *section.Kind = s.kind;
+        var flags: section.Flags = s.flags;
+        var opens: u64           = 1;
+        # a gathered section lies there as its row states, whatever its own flags say
+        if (res_named.ok.gather != 0) {
+            val row: *Gather = ?in.rules.gathers[res_named.ok.gather - 1];
+            kind  = row.kind;
+            flags = row.flags;
+            opens = row.align;
+        }
+        val jk:            Joined                = format_layout.joined(in.rules, kind);
+        val res_merged_of: res[Id[Merged], Fail] = merged_of(l, res_named.ok.name, jk.kind, flags, s.entsize);
         if (sel res_merged_of.err) { ret err[Fail].err{res_merged_of.err}; }
         val source:     u64                    = size_of(o, s);
         var size:       u64                    = source;
@@ -1168,6 +1205,8 @@ fun landings(p: *Pass, leads: *Vector[u64]) err[Fail] {
             landing:  res_landings_pushed.ok.index,
             merged:   res_merged_of.ok.index,
             priority: res_priority.ok,
+            gather:   res_named.ok.gather,
+            opens:    opens,
             key:      res_named.ok.key,
             key_len:  res_named.ok.key_len,
             align:    align,
@@ -1180,6 +1219,15 @@ fun landings(p: *Pass, leads: *Vector[u64]) err[Fail] {
         if (sel err_entries_pushed.err) { ret err[Fail].err{err_entries_pushed.err}; }
     }
     ret err[Fail].ok{};
+}
+
+# whether the entry `j` of the ordered `entries` is the first its row of the
+# rules' gathers lays into its output section
+fun opens_gather(entries: *Vector[Entry], j: usize) bool {
+    if (j == 0) { ret true; }
+    val e:    *Entry = ?entries.data[j];
+    val last: *Entry = ?entries.data[j - 1];
+    ret last.merged != e.merged || last.gather != e.gather;
 }
 
 # order the entries and give each its place in its output section, with the
@@ -1208,13 +1256,15 @@ fun entries_placed(p: *Pass) err[Fail] {
         }
         val res_ahead: res[u64, Fail] = checked.add(at, m.size, e.lead);
         if (sel res_ahead.err) { ret err[Fail].err{res_ahead.err}; }
-        val res_start: res[u64, Fail] = checked.align_up(at, res_ahead.ok, e.align);
+        var align: u64 = e.align;
+        if (align < e.opens && opens_gather(?p.entries, j)) { align = e.opens; }
+        val res_start: res[u64, Fail] = checked.align_up(at, res_ahead.ok, align);
         if (sel res_start.err) { ret err[Fail].err{fail.in_file(res_start.err, input.at(in.inputs, g.at.input).name)}; }
         val res_stop: res[u64, Fail] = checked.add(at, res_start.ok, g.size);
         if (sel res_stop.err) { ret err[Fail].err{res_stop.err}; }
         g.offset = res_start.ok;
         m.size   = res_stop.ok;
-        if (m.align < e.align) { m.align = e.align; }
+        if (m.align < align) { m.align = align; }
         j = j + 1;
         if (side.after == 0) { cnt; }
         val err_island_at_end: err[Fail] = island_at_end(p, g.merged, side.after - 1);
@@ -1794,10 +1844,12 @@ fun classify(p: *Pass) err[Fail] {
 }
 
 # image order: loaded sections, then tables in segments of their own, then
-# what no segment loads. among loaded sections those with file bytes come
-# before those with none, and within each the sections of a stated rank first
-# in rank order, then the rest by class and the order they were made in. a
-# thread-local section keeps its class's place beside its template
+# what no segment loads. among loaded sections those of a segment that takes
+# memory of the running image come before those of one that takes none, as
+# Mach-O's debugging sections do, then those with file bytes before those with
+# none, and within each the sections of a stated rank first in rank order, then
+# the rest by class and the order they were made in. a thread-local section
+# keeps its class's place beside its template
 fun arrange(p: *Pass) err[Fail] {
     val l: *Layout = p.l;
     val n: usize   = table.count[Merged](?l.merged);
@@ -1807,6 +1859,7 @@ fun arrange(p: *Pass) err[Fail] {
         val info: *Info   = ?p.infos.data[j];
         var rank: Rank    = Rank{image: info.image, rank: p.in.rules.classes[info.class].rank, stated: 1, index: j::u32};
         if (info.chosen)                                                 { rank.chosen = 1; }
+        if (info.image == 0 && apart(load_of(p.in.rules, info)))         { rank.apart = 1; }
         if (info.image == 0 && !bits(m) && (m.flags & section.TLS) == 0) { rank.empty = 1; }
         if (info.constraint != NONE) {
             val c: *Constraint = table.at[Constraint](?p.in.constraints.sections, table.nth[Constraint](info.constraint::usize));
@@ -1829,6 +1882,11 @@ fun arrange(p: *Pass) err[Fail] {
         j                                        = j + 1;
     }
     ret err[Fail].ok{};
+}
+
+# whether the format's segment `g` takes no memory of the running image
+fun apart(g: *Load) bool {
+    ret (g.flags & section.ALLOC) == 0;
 }
 
 # the page granule loaded segments respect: the system's, else the
@@ -2319,9 +2377,11 @@ fun span_order(a: *Extent, b: *Extent) i64 {
 # value, a common one's storage, and a name bound to another symbol that
 # symbol's
 fun values(p: *Pass) err[Fail] {
-    val in: *In     = p.in;
-    val l:  *Layout = p.l;
-    var i:  usize   = 0;
+    val in:          *In       = p.in;
+    val l:           *Layout   = p.l;
+    val err_reserve: err[Fail] = vectors.reserve[opt[u64]](?l.values, input.totals(in.inputs).symbols);
+    if (sel err_reserve.err) { ret err_reserve; }
+    var i: usize = 0;
     for (i < input.count(in.inputs)) {
         val err_starts_pushed: err[Fail] = vectors.push[u32](?l.starts, vector.length[opt[u64]](?l.values)::u32);
         if (sel err_starts_pushed.err) { ret err[Fail].err{err_starts_pushed.err}; }
@@ -2382,8 +2442,9 @@ fun values(p: *Pass) err[Fail] {
     ret err[Fail].ok{};
 }
 
-# the value of each name the link defines itself, at the place its row of the
-# format's bound symbols states, rounded up to the row's alignment
+# the value of each name the link defines itself, as far past the place its row
+# of the format's bound symbols states as the row says, rounded up to the row's
+# alignment
 fun bounds(p: *Pass) err[Fail] {
     val in:         *In             = p.in;
     val res_loaded: res[Span, Fail] = loaded(p);
@@ -2394,7 +2455,10 @@ fun bounds(p: *Pass) err[Fail] {
         val ln:              *resolve.Linked    = table.at[resolve.Linked](?in.resolved.linked, table.nth[resolve.Linked](i));
         val res_bound_value: res[Bounded, Fail] = bound_value(p, ln);
         if (sel res_bound_value.err) { ret err[Fail].err{fail.in_record(res_bound_value.err, ln.bound.name)}; }
-        var b: Bounded = res_bound_value.ok;
+        var b:        Bounded        = res_bound_value.ok;
+        val res_past: res[u64, Fail] = checked.add(Location{record: "bound symbol"}, b.value, ln.bound.past);
+        if (sel res_past.err) { ret err[Fail].err{res_past.err}; }
+        b.value = res_past.ok;
         if (ln.bound.align > 1) {
             val res_align_up: res[u64, Fail] = checked.align_up(Location{record: "bound symbol"}, b.value, ln.bound.align);
             if (sel res_align_up.err) { ret err[Fail].err{res_align_up.err}; }
@@ -2485,11 +2549,33 @@ fun bound_value(p: *Pass, ln: *resolve.Linked) res[Bounded, Fail] {
             ret absent_value(p, opt_named.some, ln.missing.some, loads);
         }
     }
-    if (best == NONE::usize) { ret res[Bounded, Fail].err{fail.malformed("a bound symbol's place holds no output section of the image")}; }
+    if (best == NONE::usize) {
+        if (sel opt_want.some) { ret preceding_end(p, opt_want.some); }
+        ret res[Bounded, Fail].err{fail.internal("a bound symbol's place names neither a class nor a section")};
+    }
     val m:  *Merged = table.at[Merged](?l.merged, table.nth[Merged](best));
     val on: Base    = Base.section{table.nth[Merged](best)};
     if (first) { ret res[Bounded, Fail].ok{Bounded{value: begins(m, loads), base: on}}; }
     ret res[Bounded, Fail].ok{Bounded{value: begins(m, loads) + m.size, base: on}};
+}
+
+# where a class that holds no section lies, empty: the end of the last loaded
+# section of the classes ahead of the class at `class`, the start of the
+# loaded data where none holds one, which moves with the image as the headers
+# do. thread-local zero-fill takes no address, so it ends nothing
+fun preceding_end(p: *Pass, class: usize) res[Bounded, Fail] {
+    val l:   *Layout = p.l;
+    var out: Bounded = Bounded{value: l.loaded.address, base: Base.headers{}};
+    var j:   usize   = 0;
+    for (j < table.count[Merged](?l.merged)) {
+        val m: *Merged = table.at[Merged](?l.merged, table.nth[Merged](j));
+        j = j + 1;
+        if (sel m.segment.none || p.infos.data[j - 1].class::usize >= class)    { cnt; }
+        if ((m.flags & section.TLS) != 0 && !section.has(m.kind, section.BITS)) { cnt; }
+        if (m.address + m.size < out.value)                                     { cnt; }
+        out = Bounded{value: m.address + m.size, base: Base.section{table.nth[Merged](j - 1)}};
+    }
+    ret res[Bounded, Fail].ok{out};
 }
 
 # the empty range of the output section `name` of kind `kind` that no kept
@@ -2510,7 +2596,8 @@ fun absent_value(p: *Pass, name: Id[Name], kind: *section.Kind, loads: bool) res
     var rank:      Rank            = Rank{image: 0, rank: cl.rank, stated: 1, index: table.count[Merged](?l.merged)::u32};
     var opt_lands: opt[Id[Region]] = opt[Id[Region]].none{};
     val marked:    u32             = absent_at(p, name);
-    var cn:        *Constraint     = nil;
+    if (apart(cl.load.some)) { rank.apart = 1; }
+    var cn: *Constraint = nil;
     if (marked >= 2) {
         cn        = table.at[Constraint](?p.in.constraints.sections, table.nth[Constraint]((marked - 2)::usize));
         opt_lands = cn.load;
@@ -2606,12 +2693,13 @@ fun begins(m: *Merged, loads: bool) u64 {
 }
 
 # the address of the cell `c` inside the reserved table that names its anchor,
-# relative to the output section holding the table
+# relative to the output section holding the table. a cell at the start names
+# the table itself, which is empty until it is measured
 fun cell_value(l: *Layout, r: *Reserved, c: boundary.Cell) res[Bounded, Fail] {
     val opt_anchored: opt[Id[Reservation]] = reserve.anchored(r, c.anchor);
-    if (sel opt_anchored.none)                                                { ret res[Bounded, Fail].err{fail.about(fail.unsupported("the link reserved no table the bound symbol lies in"), c.anchor.name)}; }
-    if (c.offset >= table.at[Reservation](?r.tables, opt_anchored.some).size) { ret res[Bounded, Fail].err{fail.internal("a bound symbol's cell lies past its table")}; }
-    if (opt_anchored.some.index::usize >= vector.length[Spot](?l.tables))     { ret res[Bounded, Fail].err{fail.internal("reserved table was never placed")}; }
+    if (sel opt_anchored.none)                                                                 { ret res[Bounded, Fail].err{fail.about(fail.unsupported("the link reserved no table the bound symbol lies in"), c.anchor.name)}; }
+    if (c.offset != 0 && c.offset >= table.at[Reservation](?r.tables, opt_anchored.some).size) { ret res[Bounded, Fail].err{fail.internal("a bound symbol's cell lies past its table")}; }
+    if (opt_anchored.some.index::usize >= vector.length[Spot](?l.tables))                      { ret res[Bounded, Fail].err{fail.internal("reserved table was never placed")}; }
     val sp: Spot = l.tables.data[opt_anchored.some.index::usize];
     if (!sel sp.section) { ret res[Bounded, Fail].err{fail.unsupported("a table outside the output sections has no address for a bound symbol")}; }
     val at:         Location       = Location{record: "bound symbol"};
@@ -2853,6 +2941,12 @@ pub fun table_position(l: *Layout, id: Id[Reservation]) res[Position, Fail] {
     ret at_offset(l, id, 0);
 }
 
+# the bytes of the output section `m` from `offset` on, none past its end
+fun past(m: *Merged, offset: u64) u64 {
+    if (offset > m.size) { ret 0; }
+    ret m.size - offset;
+}
+
 # where the place `within` bytes into the reserved table `id` lies
 pub fun at_offset(l: *Layout, id: Id[Reservation], within: u64) res[Position, Fail] {
     if (id.index::usize >= vector.length[Spot](?l.tables)) { ret res[Position, Fail].err{fail.internal("reserved table was never placed")}; }
@@ -2866,7 +2960,7 @@ pub fun at_offset(l: *Layout, id: Id[Reservation], within: u64) res[Position, Fa
     if (sel res_address.err) { ret res[Position, Fail].err{res_address.err}; }
     val res_file: res[u64, Fail] = checked.add(at, m.offset, res_offset.ok);
     if (sel res_file.err) { ret res[Position, Fail].err{res_file.err}; }
-    ret res[Position, Fail].ok{Position{merged: sp.section.merged, offset: res_offset.ok, address: res_address.ok, file: res_file.ok}};
+    ret res[Position, Fail].ok{Position{merged: sp.section.merged, offset: res_offset.ok, address: res_address.ok, file: res_file.ok, room: past(m, res_offset.ok)}};
 }
 
 # where the veneer `v` lies, read back from where layout put its island
@@ -2883,7 +2977,7 @@ pub fun veneer_position(l: *Layout, r: *Reserved, v: u32) res[Position, Fail] {
     if (sel res_address.err) { ret res[Position, Fail].err{res_address.err}; }
     val res_file: res[u64, Fail] = checked.add(at, m.offset, res_offset.ok);
     if (sel res_file.err) { ret res[Position, Fail].err{res_file.err}; }
-    ret res[Position, Fail].ok{Position{merged: p.merged, offset: res_offset.ok, address: res_address.ok, file: res_file.ok}};
+    ret res[Position, Fail].ok{Position{merged: p.merged, offset: res_offset.ok, address: res_address.ok, file: res_file.ok, room: past(m, res_offset.ok)}};
 }
 
 # the address of the veneer `v`

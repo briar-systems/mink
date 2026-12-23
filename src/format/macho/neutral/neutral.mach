@@ -19,7 +19,8 @@
 # makes and the writer puts back as the section. the neutral symbols are the
 # symbol table's entries in order, and a symbol the format has no entry for,
 # a section's stand-in or a label with no name, is written as the section it
-# lies in. a SUBTRACTOR record and the UNSIGNED record after it are one
+# lies in, except as a side of a difference, which takes a linker-private
+# symbol. a SUBTRACTOR record and the UNSIGNED record after it are one
 # difference relocation, an ADDEND record is the addend of the record after
 # it, and a SIGNED_n record keeps the bytes after its field in its addend.
 #
@@ -34,6 +35,7 @@
 use std.collections.sort;
 use std.collections.vector;
 use std.collections.vector.Vector;
+use std.math.bits.ctz;
 use std.memory;
 use std.types.bool.bool;
 use std.types.bool.false;
@@ -44,6 +46,7 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
+use std.types.string.str_view;
 use std.types.view.View;
 
 use A: std.allocator;
@@ -81,7 +84,6 @@ use mink.catalog.os.System;
 use mink.catalog.os.Version;
 use os_list: mink.catalog.os.list;
 use mink.catalog.trait.Trait;
-use mink.format.layout;
 use mink.format.macho.linkedit.unwind;
 use mink.format.macho.model.model;
 use mink.format.macho.model.model.Body;
@@ -138,7 +140,6 @@ use mink.model.directive;
 use mink.model.dwarf;
 use mink.model.frame;
 use mink.model.frame.Destinations;
-use mink.model.line;
 use mink.model.object;
 use mink.model.object.Contents;
 use mink.model.object.Definition;
@@ -226,14 +227,14 @@ val FRAME_OFFERS: [2]FrameOffer = [2]FrameOffer{
     FrameOffer{destination: ?frame.DEBUG, form: FrameForm.dwarf_debug{DEBUG_FRAME}},
 };
 
+val CARRIED_COUNT: usize                             = 2;
+val CARRIED:       [CARRIED_COUNT]*symbol.Visibility = [CARRIED_COUNT]*symbol.Visibility{?symbol.DEFAULT, ?symbol.HIDDEN};
+
 # what Mach-O makes of a symbol's visibility, which its registration names:
 # an external symbol is exported unless N_PEXT marks it a private external,
 # as a hidden one is, and dyld coalesces a weak definition across images, so
 # nothing withholds preemption and Mach-O carries no protected visibility
 # (Mach-O nlist, n_type)
-val CARRIED_COUNT: usize                             = 2;
-val CARRIED:       [CARRIED_COUNT]*symbol.Visibility = [CARRIED_COUNT]*symbol.Visibility{?symbol.DEFAULT, ?symbol.HIDDEN};
-
 pub val WRITTEN_VISIBILITY: symbol.Visibilities = symbol.Visibilities{carried: ?CARRIED[0], count: CARRIED_COUNT, withheld: 0, apart: false};
 
 # the sections Mach-O holds DWARF debugging information in, each in the
@@ -258,6 +259,9 @@ pub val LOWERING: Lowering = Lowering{
 
 # the widest a segment or section name is
 val NAME_SIZE: usize = 16;
+
+# the bytes of a relocation record and of a data in code entry
+val RECORD_SIZE: u64 = 8;
 
 # the bits of n_desc that hold a common symbol's alignment, a power of two
 val COMM_ALIGN_AT:   u16 = 8;
@@ -315,7 +319,8 @@ fun order_atoms(a: *Atom, b: *Atom) i64 {
 # map:         per ordinal, the neutral section plus one, or zero for the
 #              mink note section and the address significance table
 # marked:      the relocations of the mink note section, read apart
-# to_marked:   whether the section being read is the mink note section
+# noted:       per ordinal, the object's copy of a mink note section's bytes,
+#              which its relocations are read into, zero fill until one is made
 # descriptors: per ordinal, whether the section holds thread-local variable
 #              descriptors, which fold into their variables
 # firsts:      per ordinal, the index in places of its first descriptor
@@ -336,7 +341,7 @@ rec Conv {
     dic:         opt[Id[Command]];
     map:         Vector[u32];
     marked:      Table[object.Reloc];
-    to_marked:   bool;
+    noted:       Vector[Contents];
     descriptors: Vector[bool];
     firsts:      Vector[u32];
     places:      Table[Place];
@@ -464,7 +469,7 @@ pub fun platform_of(e: *Env) opt[u32] {
 # when every symbol starts one
 fun disposition_of(k: *section.Kind, name: Bytes, subsections: bool) *section.Disposition {
     if (section.has(k, section.UNWIND)) { ret ?section.RECORDS; }
-    if (section.describes(k))           { ret dwarf.disposition_of(View{data: name.data, len: name.len}); }
+    if (section.describes(k))           { ret dwarf.disposition_of(name); }
     if (subsections)                    { ret ?section.SPLIT; }
     ret ?section.WHOLE;
 }
@@ -535,7 +540,7 @@ fun command_in(c: *Conv, id: Id[Command], cm: *Command, segments: *usize) err[Fa
     if (sel cm.body.segment) {
         if (@segments != 0) { ret err[Fail].err{fail.unsupported("an object with more than one segment has no neutral form")}; }
         @segments = @segments + 1;
-        ret segment_in(c, id, ?cm.body.segment);
+        ret segment_in(c, ?cm.body.segment);
     }
     if (sel cm.body.symtab)   { ret symtab_in(c, id); }
     if (sel cm.body.dysymtab) { ret dysymtab_in(c, id); }
@@ -574,7 +579,7 @@ fun command_in(c: *Conv, id: Id[Command], cm: *Command, segments: *usize) err[Fa
 
 # keep the segment's name, protections and flags as a fact when it states a
 # name, protections other than an object's or flags
-fun segment_in(c: *Conv, id: Id[Command], seg: *model.Segment) err[Fail] {
+fun segment_in(c: *Conv, seg: *model.Segment) err[Fail] {
     if (name_len(?seg.segname[0]) != 0 || seg.maxprot != OBJECT_PROT || seg.initprot != OBJECT_PROT || seg.flags != 0) {
         var data: [20]u8;
         var i:    usize = 0;
@@ -860,7 +865,7 @@ fun section_in(c: *Conv, i: usize) err[Fail] {
     if (sel res_name.err) { ret err[Fail].err{res_name.err}; }
     # compact unwind entries are records of a fixed size, one per function
     if (kind.use == ?section.CONSUMED_UNWIND) { entsize = c.m.shape.class.unwind.size::u64; }
-    if (s.align > 63)                         { ret err[Fail].err{fail.malformed("section alignment is wider than an address")}; }
+    if (s.align::u64 > section.MAX_ALIGN_LOG) { ret err[Fail].err{fail.valued(fail.unsupported("section alignment, as a power of two, passes the largest page, 1 GiB"), s.align::i128)}; }
     var contents: Contents = Contents.zero{s.length};
     if (!write.zerofill(s)) {
         var out:            Sink                = sink.init(c.m.a, c.m.shape.order);
@@ -1182,12 +1187,13 @@ fun section_relocs(c: *Conv, n: usize, s: *model.Section) err[Fail] {
     if (write.zerofill(s))                                       { ret err[Fail].err{fail.malformed("a section with no bytes holds relocations")}; }
     # the note's relocations are kept apart, on its ordinal position, for
     # marks_in to decode; a section of the object takes its own
-    c.to_marked = is_mark(c, n);
+    val note:  bool  = is_mark(c, n);
     var into:  u32   = n::u32;
     var bytes: Bytes = Bytes{};
-    if (c.to_marked) {
-        if (!sel s.body.raw) { ret err[Fail].err{fail.malformed("the mink note section holds no bytes")}; }
-        bytes = model.bytes(c.m, ?s.body.raw.bytes);
+    if (note) {
+        val res_note_bytes: res[Bytes, Fail] = note_bytes(c, n, s);
+        if (sel res_note_bytes.err) { ret err[Fail].err{res_note_bytes.err}; }
+        bytes = res_note_bytes.ok;
     }
     or {
         val res_sec: res[u32, Fail] = neutral_section(c, n);
@@ -1209,17 +1215,37 @@ fun section_relocs(c: *Conv, n: usize, s: *model.Section) err[Fail] {
             k          = k + 1;
             if (k >= count) { ret err[Fail].err{fail.in_indexed(fail.malformed("an ADDEND record ends the relocations"), "relocation", at::u64)}; }
         }
-        val res_reloc_in: res[usize, Fail] = reloc_in(c, into::usize, s, bytes, k, opt_addend);
+        val res_reloc_in: res[usize, Fail] = reloc_in(c, note, into::usize, s, bytes, k, opt_addend);
         if (sel res_reloc_in.err) { ret err[Fail].err{fail.in_indexed(res_reloc_in.err, "relocation", at::u64)}; }
         k = res_reloc_in.ok;
     }
     ret err[Fail].ok{};
 }
 
-# add a converted relocation: to the object, or to the note's relocations
-# while the note section is being read
-fun add_converted(c: *Conv, r: object.Reloc) err[Fail] {
-    if (c.to_marked) {
+# the bytes of the mink note section at ordinal position `n`, copied out of
+# the file the first time they are asked for, as reading its relocations
+# patches them
+fun note_bytes(c: *Conv, n: usize, s: *model.Section) res[Bytes, Fail] {
+    val have: usize = vector.length[Contents](?c.noted);
+    if (n >= have) {
+        val err_grow: err[Fail] = vectors.grow[Contents](?c.noted, n + 1 - have);
+        if (sel err_grow.err) { ret res[Bytes, Fail].err{err_grow.err}; }
+    }
+    val held: *Contents = ?c.noted.data[n];
+    if (sel held.zero) {
+        if (!sel s.body.raw) { ret res[Bytes, Fail].err{fail.malformed("the mink note section holds no bytes")}; }
+        val file:    Bytes               = model.bytes(c.m, ?s.body.raw.bytes);
+        val res_own: res[Contents, Fail] = own_bytes(c.o, file.data, file.len);
+        if (sel res_own.err) { ret res[Bytes, Fail].err{res_own.err}; }
+        c.noted.data[n] = res_own.ok;
+    }
+    ret res[Bytes, Fail].ok{object.bytes(c.o, ?c.noted.data[n])};
+}
+
+# add a converted relocation to the object, or to the note's relocations when
+# `note` says it patches the note
+fun add_converted(c: *Conv, note: bool, r: object.Reloc) err[Fail] {
+    if (note) {
         val res_marked_pushed: res[Id[object.Reloc], Fail] = table.push[object.Reloc](?c.marked, r);
         if (sel res_marked_pushed.err) { ret err[Fail].err{res_marked_pushed.err}; }
         ret err[Fail].ok{};
@@ -1243,7 +1269,7 @@ fun addend_key(l: *Lookup) opt[u32] {
 
 # one relocation from record `k`, which takes the record after it as well
 # when it subtracts, returning the index of the next record
-fun reloc_in(c: *Conv, n: usize, s: *model.Section, bytes: Bytes, k: usize, carried: opt[i64]) res[usize, Fail] {
+fun reloc_in(c: *Conv, note: bool, n: usize, s: *model.Section, bytes: Bytes, k: usize, carried: opt[i64]) res[usize, Fail] {
     val count: usize  = table.count[Reloc](?s.relocs);
     val rl:    *Reloc = table.at[Reloc](?s.relocs, table.nth[Reloc](k));
     if (sel rl.scattered) { ret res[usize, Fail].err{fail.unsupported("a scattered relocation has no neutral form")}; }
@@ -1269,7 +1295,7 @@ fun reloc_in(c: *Conv, n: usize, s: *model.Section, bytes: Bytes, k: usize, carr
         if (sel res_reloc_target_ords.err) { ret res[usize, Fail].err{res_reloc_target_ords.err}; }
         val res_pairing_of: res[Pairing, Fail] = pairing_of(c, r, key.make(u.type::u32, u.length::u32, false));
         if (sel res_pairing_of.err) { ret res[usize, Fail].err{res_pairing_of.err}; }
-        val res_difference: res[object.Reloc, Fail] = difference(c, ?site, res_pairing_of.ok.plus, res_reloc_target_ords.ok, res_reloc_target.ok);
+        val res_difference: res[object.Reloc, Fail] = difference(c, note, ?site, res_pairing_of.ok.plus, res_reloc_target_ords.ok, res_reloc_target.ok);
         if (sel res_difference.err) { ret res[usize, Fail].err{res_difference.err}; }
         var d: object.Reloc = res_difference.ok;
         d.section = Id[object.Section]{index: n::u32};
@@ -1280,7 +1306,7 @@ fun reloc_in(c: *Conv, n: usize, s: *model.Section, bytes: Bytes, k: usize, carr
             d.kind  = opt_started.some;
             d.minus = opt[Id[object.Symbol]].none{};
         }
-        val err_added: err[Fail] = add_converted(c, d);
+        val err_added: err[Fail] = add_converted(c, note, d);
         if (sel err_added.err) { ret res[usize, Fail].err{err_added.err}; }
         ret res[usize, Fail].ok{k + 2};
     }
@@ -1317,17 +1343,19 @@ fun reloc_in(c: *Conv, n: usize, s: *model.Section, bytes: Bytes, k: usize, carr
         if (!sel res_reloc_target.ok.section)        { ret res[usize, Fail].err{fail.internal("a relocation target is neither a symbol nor a section")}; }
         val res_pos: res[usize, Fail] = ordinal_of(c, res_reloc_target.ok.section);
         if (sel res_pos.err) { ret res[usize, Fail].err{res_pos.err}; }
-        val ordinal: usize          = res_pos.ok;
+        val ordinal:      usize          = res_pos.ok;
+        val res_distance: res[i64, Fail] = from_section(c, r, ?site, ordinal, s.addr + place);
+        if (sel res_distance.err) { ret res[usize, Fail].err{res_distance.err}; }
+        if (descriptor(c, ordinal)) {
+            val res_named: res[object.Reloc, Fail] = described(c, r, ?site, ordinal, res_distance.ok, out);
+            if (sel res_named.err) { ret res[usize, Fail].err{res_named.err}; }
+            val err_described: err[Fail] = add_converted(c, note, res_named.ok);
+            if (sel err_described.err) { ret res[usize, Fail].err{err_described.err}; }
+            ret res[usize, Fail].ok{k + 1};
+        }
         val res_sec: res[u32, Fail] = neutral_section(c, ordinal);
         if (sel res_sec.err) { ret res[usize, Fail].err{fail.in_record(res_sec.err, "relocation")}; }
-        val res_extract: res[i64, Fail] = engine.extract(r, ?site);
-        if (sel res_extract.err) { ret res[usize, Fail].err{res_extract.err}; }
-        var x:         compute.Inputs  = compute.Inputs{s: section_at(c, ordinal).addr, p: s.addr + place};
-        val res_value: res[i128, Fail] = engine.value(r, ?site, ?x);
-        if (sel res_value.err) { ret res[usize, Fail].err{res_value.err}; }
-        # the field less the value to the section's start is the neutral
-        # addend from the section, and the target lies where the field counts
-        val res_rel: res[object.Reloc, Fail] = resolve(c, res_sec.ok, engine.target_offset(r, res_extract.ok - res_value.ok::i64)::i64);
+        val res_rel: res[object.Reloc, Fail] = resolve(c, res_sec.ok, res_distance.ok);
         if (sel res_rel.err) { ret res[usize, Fail].err{res_rel.err}; }
         val res_placed_addend: res[i64, Fail] = engine.placed_addend(r, res_rel.ok.addend);
         if (sel res_placed_addend.err) { ret res[usize, Fail].err{res_placed_addend.err}; }
@@ -1337,14 +1365,70 @@ fun reloc_in(c: *Conv, n: usize, s: *model.Section, bytes: Bytes, k: usize, carr
         # neutral bytes take the addend as a record naming the symbol holds it
         val err_put_addend: err[Fail] = engine.put_addend(r, ?site, out.addend);
         if (sel err_put_addend.err) { ret res[usize, Fail].err{err_put_addend.err}; }
-        if (!c.to_marked && !stands_in(c, res_rel.ok.target)) {
+        if (!note && !stands_in(c, res_rel.ok.target)) {
             val err_add_fact: err[Fail] = add_fact(c.o, fact.LOCAL_RECORD, table.count[object.Reloc](?c.o.relocs)::u64, Contents.zero{0});
             if (sel err_add_fact.err) { ret res[usize, Fail].err{err_add_fact.err}; }
         }
     }
-    val err_added: err[Fail] = add_converted(c, out);
+    val err_added: err[Fail] = add_converted(c, note, out);
     if (sel err_added.err) { ret res[usize, Fail].err{err_added.err}; }
     ret res[usize, Fail].ok{k + 1};
+}
+
+# the target of a relocation of row `r` at `site`, whose place lies at `p`, as
+# a distance from the start of the section at ordinal position `n` its record
+# names: the field less the value to the section's start is the neutral addend
+# from the section, and the target lies where the field counts
+fun from_section(c: *Conv, r: *Row, site: *Site, n: usize, p: u64) res[i64, Fail] {
+    val res_extract: res[i64, Fail] = engine.extract(r, site);
+    if (sel res_extract.err) { ret res_extract; }
+    var x:         compute.Inputs  = compute.Inputs{s: section_at(c, n).addr, p: p};
+    val res_value: res[i128, Fail] = engine.value(r, site, ?x);
+    if (sel res_value.err) { ret res[i64, Fail].err{res_value.err}; }
+    ret res[i64, Fail].ok{engine.target_offset(r, res_extract.ok - res_value.ok::i64)::i64};
+}
+
+# `out` naming the symbol of the thread-local variable descriptor at `offset`
+# of the section at ordinal position `n`, which a record that names the section
+# means. the descriptor folds into its variable, so the symbol that names it
+# states the reference, and the field takes a zero addend
+fun described(c: *Conv, r: *Row, site: *Site, n: usize, offset: i64, out: object.Reloc) res[object.Reloc, Fail] {
+    if (offset < 0) { ret res[object.Reloc, Fail].err{fail.malformed("a relocation points before its section")}; }
+    val res_named: res[u32, Fail] = descriptor_symbol(c, n, offset::u64);
+    if (sel res_named.err) { ret res[object.Reloc, Fail].err{res_named.err}; }
+    var named: object.Reloc = out;
+    named.target = Target.symbol{Id[object.Symbol]{index: res_named.ok}};
+    named.addend = 0;
+    val err_put: err[Fail] = engine.put_addend(r, site, 0);
+    if (sel err_put.err) { ret res[object.Reloc, Fail].err{err_put.err}; }
+    ret res[object.Reloc, Fail].ok{named};
+}
+
+# the index of the symbol naming the descriptor at `offset` of the section at
+# ordinal position `n`, an external one before a local
+fun descriptor_symbol(c: *Conv, n: usize, offset: u64) res[u32, Fail] {
+    val res_variable: res[Place, Fail] = variable_of(c, n, offset);
+    if (sel res_variable.err) { ret res[u32, Fail].err{res_variable.err}; }
+    if (sel c.symbols.none)   { ret res[u32, Fail].err{fail.malformed("names a thread-local variable descriptor no symbol names")}; }
+    val t:     *model.Symbols = ?c.symbols.some;
+    val want:  u64            = section_at(c, n).addr + offset;
+    var found: opt[u32]       = opt[u32].none{};
+    var k:     usize          = 0;
+    for (k < table.count[Nlist](t.symbols)) {
+        val e: *Nlist = table.at[Nlist](t.symbols, table.nth[Nlist](k));
+        k = k + 1;
+        if (model.stab(e) != 0 || model.symbol_type(e) != tables.N_SECT.value::u8 || e.value != want) { cnt; }
+        val res_ref: res[opt[SectionRef], Fail] = model.symbol_section(?c.ords, t, table.nth[Nlist](k - 1));
+        if (sel res_ref.err)     { ret res[u32, Fail].err{res_ref.err}; }
+        if (sel res_ref.ok.none) { cnt; }
+        val res_pos: res[usize, Fail] = ordinal_of(c, res_ref.ok.some);
+        if (sel res_pos.err)                     { ret res[u32, Fail].err{res_pos.err}; }
+        if (res_pos.ok != n)                     { cnt; }
+        if (sel found.none || model.external(e)) { found = opt[u32].some{(k - 1)::u32}; }
+        if (model.external(e))                   { brk; }
+    }
+    if (sel found.none) { ret res[u32, Fail].err{fail.malformed("names a thread-local variable descriptor no symbol names")}; }
+    ret res[u32, Fail].ok{found.some};
 }
 
 # the section offset kind of `bits` the difference `d` is when it subtracts
@@ -1409,7 +1493,7 @@ fun spells_start(v: View, s: *model.Section) bool {
 # only local labels; arm64's never does. both sides named by a section leave
 # the field holding one address less the other, so where either lies cannot
 # be told and the difference is refused
-fun difference(c: *Conv, site: *Site, add: *Row, plus: model.RelocTarget, minus: model.RelocTarget) res[object.Reloc, Fail] {
+fun difference(c: *Conv, note: bool, site: *Site, add: *Row, plus: model.RelocTarget, minus: model.RelocTarget) res[object.Reloc, Fail] {
     if (!sel plus.symbol && !sel plus.section)   { ret res[object.Reloc, Fail].err{fail.unsupported("a difference whose adding record is absolute has no neutral form")}; }
     if (!sel minus.symbol && !sel minus.section) { ret res[object.Reloc, Fail].err{fail.unsupported("a difference whose subtracting record is absolute has no neutral form")}; }
     if (sel plus.section && sel minus.section)   { ret res[object.Reloc, Fail].err{fail.unsupported("a difference whose records both name a section holds one address less the other, so neither can be found in its section")}; }
@@ -1445,7 +1529,7 @@ fun difference(c: *Conv, site: *Site, add: *Row, plus: model.RelocTarget, minus:
         if (sel res_rel.err) { ret res[object.Reloc, Fail].err{res_rel.err}; }
         out.target = res_rel.ok.target;
         out.addend = res_rel.ok.addend;
-        if (!c.to_marked && !stands_in(c, res_rel.ok.target)) {
+        if (!note && !stands_in(c, res_rel.ok.target)) {
             val err_add_fact: err[Fail] = add_fact(c.o, fact.LOCAL_RECORD, table.count[object.Reloc](?c.o.relocs)::u64, Contents.zero{0});
             if (sel err_add_fact.err) { ret res[object.Reloc, Fail].err{err_add_fact.err}; }
         }
@@ -1495,24 +1579,11 @@ fun dwarf_section(c: *Conv, d: offsets.Debug) opt[u32] {
     for (i < vector.length[SectionRef](?c.ords.refs)) {
         val s: *model.Section = section_at(c, i);
         i = i + 1;
-        if (s == nil || c.map.data[i - 1] == 0)                                         { cnt; }
-        if (!field_is(?s.segname[0], DWARF_SEGMENT) || !field_is(?s.sectname[0], want)) { cnt; }
+        if (s == nil || c.map.data[i - 1] == 0)                                                   { cnt; }
+        if (!model.name_is(?s.segname[0], DWARF_SEGMENT) || !model.name_is(?s.sectname[0], want)) { cnt; }
         ret opt[u32].some{c.map.data[i - 1] - 1};
     }
     ret opt[u32].none{};
-}
-
-# whether the sixteen byte name field `p` spells `want`, padded with NULs
-fun field_is(p: *u8, want: str) bool {
-    val n: usize = str_len(want);
-    var i: usize = 0;
-    for (i < NAME_SIZE) {
-        var b: u8 = 0;
-        if (i < n)     { b = want[i]; }
-        if (p[i] != b) { ret false; }
-        i = i + 1;
-    }
-    ret true;
 }
 
 # the bytes of the __DWARF section `d` names, for the offset walk
@@ -1612,7 +1683,7 @@ fun dwarf_relocs(c: *Conv, found: *Vector[offsets.Offset], patched: *Vector[Patc
         if (sel res_stand_in.err) { ret err[Fail].err{res_stand_in.err}; }
         var kind: *reloc.Kind = ?reloc.SECREL32;
         if (f.width == 8) { kind = ?reloc.SECREL64; }
-        val err_added: err[Fail] = add_converted(c, object.Reloc{section: Id[object.Section]{index: opt_in.some}, offset: f.at, kind: kind, target: Target.symbol{res_stand_in.ok}, addend: f.value:~i64});
+        val err_added: err[Fail] = add_converted(c, false, object.Reloc{section: Id[object.Section]{index: opt_in.some}, offset: f.at, kind: kind, target: Target.symbol{res_stand_in.ok}, addend: f.value:~i64});
         if (sel err_added.err) { ret err_added; }
     }
     ret err[Fail].ok{};
@@ -1648,8 +1719,11 @@ fun marks_in(c: *Conv) err[Fail] {
         }
         val s:    *model.Section = section_at(c, k);
         var data: Bytes          = Bytes{};
-        if (sel s.body.raw)    { data = model.bytes(c.m, ?s.body.raw.bytes); }
-        or (!sel s.body.empty) { ret err[Fail].err{fail.in_indexed(fail.malformed("the mink note section holds no bytes"), "section", k::u64)}; }
+        if (!sel s.body.empty) {
+            val res_note_bytes: res[Bytes, Fail] = note_bytes(c, k, s);
+            if (sel res_note_bytes.err) { ret err[Fail].err{fail.in_indexed(res_note_bytes.err, "section", k::u64)}; }
+            data = res_note_bytes.ok;
+        }
         val res_run: res[mark.Run, Fail] = mark.decode(c.o, data, 0, s.offset::u64, width, c.m.shape.order, ?table.items[object.Reloc](?c.marked)[first], count);
         if (sel res_run.err)           { ret err[Fail].err{fail.in_indexed(res_run.err, "section", k::u64)}; }
         if (res_run.ok.count != count) { ret err[Fail].err{fail.in_indexed(fail.malformed("a relocation of the mink note section patches no payload"), "section", k::u64)}; }
@@ -1700,7 +1774,6 @@ fun by_value(a: *u64, b: *u64) i64 {
 # width, which the set resolves in place, its addend in its field. a pointer
 # of another base is left as read
 fun frames_in(c: *Conv) err[Fail] {
-    c.to_marked = false;
     var spans:        Vector[Span]      = vector.init[Span](c.m.a);
     var patched:      Vector[u64]       = vector.init[u64](c.m.a);
     var cies:         Vector[parse.Cie] = vector.init[parse.Cie](c.m.a);
@@ -1849,7 +1922,7 @@ fun implicit(c: *Conv, sec: u32, bytes: Bytes, s: *model.Section, spans: *Vector
     var site:    Site      = Site{file: "section", section: "section", data: bytes.data, size: bytes.len::u64, offset: p.at, order: c.m.shape.order};
     val err_put: err[Fail] = engine.put_addend(res_targeting.ok, ?site, res_rel.ok.addend);
     if (sel err_put.err) { ret err_put; }
-    ret add_converted(c, object.Reloc{section: Id[object.Section]{index: sec}, offset: p.at, kind: res_targeting.ok.kind, target: res_rel.ok.target, addend: res_rel.ok.addend});
+    ret add_converted(c, false, object.Reloc{section: Id[object.Section]{index: sec}, offset: p.at, kind: res_targeting.ok.kind, target: res_rel.ok.target, addend: res_rel.ok.addend});
 }
 
 # the place of each thread-local variable a section of descriptors names,
@@ -2102,7 +2175,7 @@ pub fun to_neutral(m: *MachO, rows: *Registry, o: *Object) err[Fail] {
         val err_gone: err[Fail] = object.dnit(?built);
         ret err[Fail].err{res_ords.err};
     }
-    var c:           Conv      = Conv{m: m, o: ?built, reg: rows, ords: res_ords.ok, symbols: model.symbol_table(m), atoms: vector.init[Atom](m.a), stand_ins: vector.init[u32](m.a), map: vector.init[u32](m.a), marked: table.init[object.Reloc](m.a), descriptors: vector.init[bool](m.a), firsts: vector.init[u32](m.a), places: table.init[Place](m.a)};
+    var c:           Conv      = Conv{m: m, o: ?built, reg: rows, ords: res_ords.ok, symbols: model.symbol_table(m), atoms: vector.init[Atom](m.a), stand_ins: vector.init[u32](m.a), map: vector.init[u32](m.a), marked: table.init[object.Reloc](m.a), noted: vector.init[Contents](m.a), descriptors: vector.init[bool](m.a), firsts: vector.init[u32](m.a), places: table.init[Place](m.a)};
     var err_convert: err[Fail] = convert(?c);
     err_convert = fail.kept(err_convert, vectors.dnit[bool](?c.descriptors));
     err_convert = fail.kept(err_convert, vectors.dnit[u32](?c.firsts));
@@ -2110,6 +2183,7 @@ pub fun to_neutral(m: *MachO, rows: *Registry, o: *Object) err[Fail] {
     err_convert = fail.kept(err_convert, model.ordinals_dnit(?c.ords));
     err_convert = fail.kept(err_convert, vectors.dnit[u32](?c.map));
     err_convert = fail.kept(err_convert, table.dnit[object.Reloc](?c.marked));
+    err_convert = fail.kept(err_convert, vectors.dnit[Contents](?c.noted));
     err_convert = fail.kept(err_convert, vectors.dnit[Atom](?c.atoms));
     err_convert = fail.kept(err_convert, vectors.dnit[u32](?c.stand_ins));
     if (sel err_convert.err) {
@@ -2278,12 +2352,8 @@ fun coalesced(o: *Object, n: usize) bool {
 # anchored
 fun begin_build(b: *Build) err[Fail] {
     val o: *Object = b.o;
-    if (table.count[object.Entry](?o.entries) != 0)        { ret err[Fail].err{fail.unsupported("Mach-O has no index spaces")}; }
-    if (vector.length[object.Note](?o.notes) != 0)         { ret err[Fail].err{fail.unsupported("a Mach-O object holds no notes")}; }
-    if (table.count[object.Dependency](?o.libraries) != 0) { ret err[Fail].err{fail.unsupported("a Mach-O object links no library")}; }
-    if (sectioned(o))                                      { ret err[Fail].err{fail.unsupported("Mach-O has no section groups, only weak definitions coalesced by symbol")}; }
-    if (!atoms_split(o))                                   { ret err[Fail].err{fail.unsupported("a copy starts no atom of its own, because Mach-O cuts a section by symbol only where it is split")}; }
-    if (sel o.library.some)                                { ret err[Fail].err{fail.unsupported("a Mach-O object describes no library")}; }
+    if (sectioned(o))    { ret err[Fail].err{fail.unsupported("Mach-O has no section groups, only weak definitions coalesced by symbol")}; }
+    if (!atoms_split(o)) { ret err[Fail].err{fail.unsupported("a copy starts no atom of its own, because Mach-O cuts a section by symbol only where it is split")}; }
     if (o.target.arch != b.target.arch) {
         ret err[Fail].err{fail.about(fail.unsupported("the object is for another architecture than the target"), o.target.arch.name)};
     }
@@ -2302,13 +2372,114 @@ fun begin_build(b: *Build) err[Fail] {
     if (sel err_lowered.err) { ret err_lowered; }
     val err_threaded: err[Fail] = threaded(b);
     if (sel err_threaded.err) { ret err_threaded; }
+    val err_joined: err[Fail] = joined(b);
+    if (sel err_joined.err) { ret err_joined; }
     val err_anchored: err[Fail] = anchored(b);
     if (sel err_anchored.err) { ret err_anchored; }
     val err_nameless: err[Fail] = naming.nameless(b.o);
     if (sel err_nameless.err) { ret err_nameless; }
     b.nsec = table.count[object.Section](?b.o.sections);
     b.nsym = table.count[object.Symbol](?b.o.symbols);
-    ret object.exported(b.o, true, ?b.exported);
+    ret object.exported(b.o, object.Exports.named{}, ?b.exported);
+}
+
+# whether the file states MH_SUBSECTIONS_VIA_SYMBOLS, which any section cut
+# per symbol needs. the flag holds for every section of the file
+fun subsectioned(o: *Object) bool {
+    var i: usize = 0;
+    for (i < table.count[object.Section](?o.sections)) {
+        if (object.section_at(o, table.nth[object.Section](i)).disposition == ?section.SPLIT) { ret true; }
+        i = i + 1;
+    }
+    ret false;
+}
+
+# whether a later link must keep `s` whole though the file states the flag:
+# loaded code or data that is one atom here, cut neither by content nor as
+# records or debug information
+fun one_atom(s: *object.Section) bool {
+    if (s.disposition != ?section.WHOLE || !s.kind.use.placed) { ret false; }
+    ret s.kind.entries == nil && !section.describes(s.kind) && !section.has(s.kind, section.UNWIND);
+}
+
+# whether `y` starts an atom inside a section that must stay one
+fun cuts_whole(o: *Object, y: *object.Symbol) bool {
+    val d: Definition = y.def;
+    if (!sel d.placed)                       { ret false; }
+    if (d.placed.offset == 0 || y.alt_entry) { ret false; }
+    ret one_atom(object.section_at(o, d.placed.section));
+}
+
+# under the file-wide flag a link cuts every section at its symbols, so a
+# section that is one atom states each symbol past its start as an alternate
+# entry, and takes a linker-private symbol at its start when its first symbol
+# lies past it, so no byte of it starts an atom of its own. the object is a
+# copy, so the one the caller handed over stays as it was
+fun joined(b: *Build) err[Fail] {
+    if (!subsectioned(b.o)) { ret err[Fail].ok{}; }
+    var some: bool  = false;
+    var k:    usize = 0;
+    for (k < table.count[object.Symbol](?b.o.symbols) && !some) {
+        some = cuts_whole(b.o, object.symbol_at(b.o, Id[object.Symbol]{index: k::u32}));
+        k    = k + 1;
+    }
+    if (!some) { ret err[Fail].ok{}; }
+    val err_copied: err[Fail] = copied(b);
+    if (sel err_copied.err) { ret err_copied; }
+    var heads:           Vector[u64] = vector.init[u64](b.a);
+    val err_heads_given: err[Fail]   = heads_given(b, ?heads);
+    val err_rel:         err[Fail]   = vectors.dnit[u64](?heads);
+    if (sel err_heads_given.err) { ret err_heads_given; }
+    if (sel err_rel.err)         { ret err_rel; }
+    k = 0;
+    for (k < table.count[object.Symbol](?b.o.symbols)) {
+        val y: *object.Symbol = object.symbol_at(b.o, Id[object.Symbol]{index: k::u32});
+        if (cuts_whole(b.o, y)) { y.alt_entry = true; }
+        k = k + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+# a symbol at the start of each one-atom section whose first symbol the format
+# writes an entry for lies past it. `heads` holds, per section, that symbol's
+# offset plus one, zero for none
+fun heads_given(b: *Build, heads: *Vector[u64]) err[Fail] {
+    val n: usize = table.count[object.Section](?b.o.sections);
+    if (n == 0) { ret err[Fail].ok{}; }
+    val err_grow: err[Fail] = vectors.grow[u64](heads, n);
+    if (sel err_grow.err) { ret err[Fail].err{err_grow.err}; }
+    var k: usize = 0;
+    for (k < table.count[object.Symbol](?b.o.symbols)) {
+        val y: *object.Symbol = object.symbol_at(b.o, Id[object.Symbol]{index: k::u32});
+        k = k + 1;
+        val d: Definition = y.def;
+        if (!sel d.placed)        { cnt; }
+        if (as_section(b, k - 1)) { cnt; }
+        val slot: *u64 = ?heads.data[d.placed.section.index::usize];
+        if (@slot == 0 || d.placed.offset + 1 < @slot) { @slot = d.placed.offset + 1; }
+    }
+    var i: usize = 0;
+    for (i < n) {
+        if (heads.data[i] > 1 && one_atom(object.section_at(b.o, Id[object.Section]{index: i::u32}))) {
+            val res_private_out: res[Id[object.Symbol], Fail] = private_out(b, i::u32, 0, false);
+            if (sel res_private_out.err) { ret err[Fail].err{res_private_out.err}; }
+        }
+        i = i + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+# make the build read a copy of the object, which its later passes may change,
+# unless it already does
+fun copied(b: *Build) err[Fail] {
+    val fresh: bool = sel b.copy.none;
+    if (fresh) {
+        val res_copy: res[Object, Fail] = object.copy(b.a, b.o);
+        if (sel res_copy.err) { ret err[Fail].err{res_copy.err}; }
+        b.copy = opt[Object].some{res_copy.ok};
+    }
+    if (sel b.copy.some) { b.o = ?b.copy.some; }
+    ret err[Fail].ok{};
 }
 
 # build from a copy of the object with its records lowered in the encodings
@@ -2380,13 +2551,8 @@ fun threaded(b: *Build) err[Fail] {
     if (sel opt_sys.none) { ret err[Fail].err{fail.unsupported("a thread-local variable's descriptor binds an accessor only the system's loader provides, so the object's target must name the system")}; }
     val res_accessor: res[str, Fail] = os.system_symbol(opt_sys.some, ?os.TLV_BOOTSTRAP);
     if (sel res_accessor.err) { ret err[Fail].err{res_accessor.err}; }
-    val fresh: bool = sel b.copy.none;
-    if (fresh) {
-        val res_copy: res[Object, Fail] = object.copy(b.a, b.o);
-        if (sel res_copy.err) { ret err[Fail].err{res_copy.err}; }
-        b.copy = opt[Object].some{res_copy.ok};
-    }
-    if (sel b.copy.some) { b.o = ?b.copy.some; }
+    val err_copied: err[Fail] = copied(b);
+    if (sel err_copied.err) { ret err_copied; }
     var stands:              Vector[u32] = vector.init[u32](b.a);
     var zeros:               Vector[u8]  = vector.init[u8](b.a);
     val err_descriptors_out: err[Fail]   = descriptors_out(b, res_accessor.ok, vars, ?stands, ?zeros);
@@ -2415,13 +2581,23 @@ fun descriptors_out(b: *Build, accessor: str, vars: usize, stands: *Vector[u32],
     if (sel res_held.err) { ret err[Fail].err{res_held.err}; }
     val res_name: res[Id[Name], Fail] = object.name_str(o, naming.THREAD_VARS);
     if (sel res_name.err) { ret err[Fail].err{res_name.err}; }
+    var apart_vars: *section.Disposition = ?section.SPLIT;
+    var v:          usize                = 0;
+    for (v < n) {
+        val y: *object.Symbol = object.symbol_at(o, Id[object.Symbol]{index: v::u32});
+        v = v + 1;
+        val def: Definition = y.def;
+        if (!symbol.names(y.kind, symbol.THREAD))                                   { cnt; }
+        if (!sel def.placed)                                                        { cnt; }
+        if (object.section_at(o, def.placed.section).disposition != ?section.SPLIT) { apart_vars = ?section.WHOLE; }
+    }
     val res_add_section: res[Id[object.Section], Fail] = object.add_section(o, object.Section{
         name:        opt[Id[Name]].some{res_name.ok},
         kind:        ?section.DATA,
         flags:       section.DATA.flags,
         align:       b.cls.addr::u64,
         contents:    res_held.ok,
-        disposition: ?section.WHOLE,
+        disposition: apart_vars,
     });
     if (sel res_add_section.err) { ret err[Fail].err{res_add_section.err}; }
     val err_typed: err[Fail] = add_fact(o, fact.SECTION_TYPE, (res_add_section.ok.index::u64 << 32) | tables.S_THREAD_LOCAL_VARIABLES.value, Contents.zero{0});
@@ -2564,6 +2740,44 @@ fun anchor_place(w: Want) Atom {
     ret Atom{section: w.section, offset: 0};
 }
 
+# the place a side of a difference names when the format writes its symbol
+# as a section: a symbol at exactly that place, so the addend the record
+# holds stays as it is. none for a side with an entry of its own
+fun side_want(b: *Build, t: Target) opt[Want] {
+    if (!sel t.symbol)                                                     { ret opt[Want].none{}; }
+    if (t.symbol.index::usize >= table.count[object.Symbol](?b.o.symbols)) { ret opt[Want].none{}; }
+    if (!as_section(b, t.symbol.index::usize))                             { ret opt[Want].none{}; }
+    val d: Definition = object.symbol_at(b.o, t.symbol).def;
+    if (!sel d.placed) { ret opt[Want].none{}; }
+    ret opt[Want].some{Want{section: d.placed.section.index, at: d.placed.offset:~i64, exact: true}};
+}
+
+# the side `t` of a difference, named by the symbol of `places` at its place
+# when the format writes its own as a section, else as it is
+fun side_named(b: *Build, places: *Vector[Atom], t: Target) res[Target, Fail] {
+    val opt_side: opt[Want] = side_want(b, t);
+    if (sel opt_side.none) { ret res[Target, Fail].ok{t}; }
+    val opt_found: opt[*Atom] = symbol_at_exactly(places, opt_side.some.section, opt_side.some.at::u64);
+    if (sel opt_found.none) { ret res[Target, Fail].err{fail.internal("a difference names no symbol after one was added for it")}; }
+    ret res[Target, Fail].ok{Target.symbol{Id[object.Symbol]{index: opt_found.some.sym}}};
+}
+
+# add to `adds` the symbol a record that wants `want` needs and no symbol of
+# `places` serves. an alternate entry belongs to the atom before it, so one in
+# the bytes before the section's first atom takes the section's start as well
+fun add_missing(places: *Vector[Atom], adds: *Vector[Atom], want: opt[Want]) err[Fail] {
+    if (sel want.none) { ret err[Fail].ok{}; }
+    val opt_found: opt[*Atom] = anchor_of(places, want.some);
+    if (sel opt_found.some) { ret err[Fail].ok{}; }
+    val added:           Atom      = anchor_place(want.some);
+    val err_adds_pushed: err[Fail] = vectors.push[Atom](adds, added);
+    if (sel err_adds_pushed.err) { ret err[Fail].err{err_adds_pushed.err}; }
+    if (!added.alt)              { ret err[Fail].ok{}; }
+    val opt_head: opt[*Atom] = atom_at(places, added.section, added.offset);
+    if (sel opt_head.some) { ret err[Fail].ok{}; }
+    ret vectors.push[Atom](adds, Atom{section: added.section, offset: 0});
+}
+
 # name each record whose row names its target by a symbol, and whose target
 # the format writes as its section, by a symbol instead, as LLVM's Mach-O
 # writer does: the symbol of the atom that holds the target with the distance
@@ -2573,25 +2787,28 @@ fun anchor_place(w: Want) Atom {
 # symbol is added, named `l`, the section's index, `_` and its offset in the
 # section, whose `l` prefix keeps it out of every image. one past the start is an alternate entry of the
 # atom before it, the section's start taking a symbol when no atom precedes
-# it, so no atom is split. the object is a copy, so the
+# it, so no atom is split. each side of a difference the format writes as its
+# section, which a subtracting record cannot name, takes a symbol at exactly
+# its place the same way. the object is a copy, so the
 # one the caller handed over stays as it was
 fun anchored(b: *Build) err[Fail] {
     val n:    usize = table.count[object.Reloc](?b.o.relocs);
     var some: bool  = false;
     var i:    usize = 0;
     for (i < n && !some) {
-        val opt_anchoring: opt[Anchoring] = anchoring(b, table.at[object.Reloc](?b.o.relocs, table.nth[object.Reloc](i)));
+        val r:             *object.Reloc  = table.at[object.Reloc](?b.o.relocs, table.nth[object.Reloc](i));
+        val opt_anchoring: opt[Anchoring] = anchoring(b, r);
         some = sel opt_anchoring.some;
-        i    = i + 1;
+        if (sel r.minus.some) {
+            val opt_target_side: opt[Want] = side_want(b, r.target);
+            val opt_minus_side:  opt[Want] = side_want(b, Target.symbol{r.minus.some});
+            some = sel opt_target_side.some || sel opt_minus_side.some;
+        }
+        i = i + 1;
     }
     if (!some) { ret err[Fail].ok{}; }
-    val fresh: bool = sel b.copy.none;
-    if (fresh) {
-        val res_copy: res[Object, Fail] = object.copy(b.a, b.o);
-        if (sel res_copy.err) { ret err[Fail].err{res_copy.err}; }
-        b.copy = opt[Object].some{res_copy.ok};
-    }
-    if (sel b.copy.some) { b.o = ?b.copy.some; }
+    val err_copied: err[Fail] = copied(b);
+    if (sel err_copied.err) { ret err_copied; }
     var places:          Vector[Atom] = vector.init[Atom](b.a);
     var adds:            Vector[Atom] = vector.init[Atom](b.a);
     val err_anchors_out: err[Fail]    = anchors_out(b, ?places, ?adds);
@@ -2615,25 +2832,21 @@ fun anchors_out(b: *Build, places: *Vector[Atom], adds: *Vector[Atom]) err[Fail]
     val n: usize = table.count[object.Reloc](?b.o.relocs);
     var i: usize = 0;
     for (i < n) {
-        val r:             *object.Reloc  = table.at[object.Reloc](?b.o.relocs, table.nth[object.Reloc](i));
-        val opt_anchoring: opt[Anchoring] = anchoring(b, r);
+        val r: *object.Reloc = table.at[object.Reloc](?b.o.relocs, table.nth[object.Reloc](i));
         i = i + 1;
+        if (sel r.minus.some) {
+            var err_side: err[Fail] = add_missing(places, adds, side_want(b, r.target));
+            if (!sel err_side.err) { err_side = add_missing(places, adds, side_want(b, Target.symbol{r.minus.some})); }
+            if (sel err_side.err)  { ret err_side; }
+            cnt;
+        }
+        val opt_anchoring: opt[Anchoring] = anchoring(b, r);
         if (sel opt_anchoring.none) { cnt; }
         val res_wanted: res[Want, Fail] = wanted(b, r, opt_anchoring.some);
         if (sel res_wanted.err) { ret err[Fail].err{fail.in_indexed(res_wanted.err, "relocation", (i - 1)::u64)}; }
-        val opt_found: opt[*Atom] = anchor_of(places, res_wanted.ok);
-        if (sel opt_found.some) { cnt; }
         if (res_wanted.ok.atom) { cnt; }
-        val want:            Atom      = anchor_place(res_wanted.ok);
-        val err_adds_pushed: err[Fail] = vectors.push[Atom](adds, want);
-        if (sel err_adds_pushed.err) { ret err[Fail].err{err_adds_pushed.err}; }
-        # an alternate entry belongs to the atom before it, so one in the
-        # bytes before the section's first atom takes the section's start
-        if (!want.alt) { cnt; }
-        val opt_head: opt[*Atom] = atom_at(places, want.section, want.offset);
-        if (sel opt_head.some) { cnt; }
-        val err_adds_pushed_atom: err[Fail] = vectors.push[Atom](adds, Atom{section: want.section, offset: 0});
-        if (sel err_adds_pushed_atom.err) { ret err[Fail].err{err_adds_pushed_atom.err}; }
+        val err_missing: err[Fail] = add_missing(places, adds, opt[Want].some{res_wanted.ok});
+        if (sel err_missing.err) { ret err_missing; }
     }
     sort.sort_by[Atom](adds.data, vector.length[Atom](adds), order_atoms);
     var j: usize = 0;
@@ -2652,9 +2865,20 @@ fun anchors_out(b: *Build, places: *Vector[Atom], adds: *Vector[Atom]) err[Fail]
     sort.sort_by[Atom](places.data, vector.length[Atom](places), order_atoms);
     i = 0;
     for (i < n) {
-        val r:             *object.Reloc  = table.at[object.Reloc](?b.o.relocs, table.nth[object.Reloc](i));
-        val opt_anchoring: opt[Anchoring] = anchoring(b, r);
+        val r: *object.Reloc = table.at[object.Reloc](?b.o.relocs, table.nth[object.Reloc](i));
         i = i + 1;
+        val minus: opt[Id[object.Symbol]] = r.minus;
+        if (sel minus.some) {
+            val res_target_side: res[Target, Fail] = side_named(b, places, r.target);
+            if (sel res_target_side.err) { ret err[Fail].err{fail.in_indexed(res_target_side.err, "relocation", (i - 1)::u64)}; }
+            val res_minus_side: res[Target, Fail] = side_named(b, places, Target.symbol{minus.some});
+            if (sel res_minus_side.err) { ret err[Fail].err{fail.in_indexed(res_minus_side.err, "relocation", (i - 1)::u64)}; }
+            r.target = res_target_side.ok;
+            val named: Target = res_minus_side.ok;
+            if (sel named.symbol) { r.minus = opt[Id[object.Symbol]].some{named.symbol}; }
+            cnt;
+        }
+        val opt_anchoring: opt[Anchoring] = anchoring(b, r);
         if (sel opt_anchoring.none) { cnt; }
         val res_wanted: res[Want, Fail] = wanted(b, r, opt_anchoring.some);
         if (sel res_wanted.err) { ret err[Fail].err{fail.in_indexed(res_wanted.err, "relocation", (i - 1)::u64)}; }
@@ -2787,16 +3011,6 @@ fun fact_out(b: *Build, f: *Fact) err[Fail] {
     ret err[Fail].err{fail.unsupported("Mach-O fact has no meaning")};
 }
 
-# the segment a nameless section of `s` loads in: the layout class its flags
-# and roles place it in
-fun segment_for(s: *object.Section) res[str, Fail] {
-    val opt_class_taking: opt[*layout.Class] = layout.class_taking(?naming.LAYOUT, s.flags, s.kind);
-    if (sel opt_class_taking.none) { ret res[str, Fail].err{fail.about(fail.unsupported("the layout has no class for a section of these flags"), s.kind.name)}; }
-    val k: *layout.Class = opt_class_taking.some;
-    if (sel k.load.none) { ret res[str, Fail].err{fail.about(fail.unsupported("the layout places a section of this kind in no segment"), s.kind.name)}; }
-    ret res[str, Fail].ok{k.load.some.name};
-}
-
 # copy a name of `n` bytes into a sixteen byte field, refusing a longer one
 pub fun name16(out: *u8, p: *u8, n: usize) err[Fail] {
     if (n > NAME_SIZE) { ret err[Fail].err{fail.malformed("a segment or section name is longer than sixteen bytes")}; }
@@ -2834,17 +3048,17 @@ fun section_out(b: *Build, n: usize) err[Fail] {
     var s:   naming.Split;
     if (sel sec.name.some) {
         val v: View = object.name_of(b.o, sec.name.some);
-        s = naming.split(Bytes{data: v.data, len: v.len});
+        s = naming.split(v);
     }
     or {
         val res_name: res[str, Fail] = naming.name_of(key);
         if (sel res_name.err) { ret out_dnit(?out, res_name.err); }
-        s = naming.split(Bytes{data: res_name.ok::*u8, len: str_len(res_name.ok)});
+        s = naming.split(str_view(res_name.ok));
     }
     if (!s.comma) {
-        val res_seg: res[str, Fail] = segment_for(sec);
+        val res_seg: res[str, Fail] = naming.segment_of(sec.kind, sec.flags);
         if (sel res_seg.err) { ret out_dnit(?out, res_seg.err); }
-        s.segment = Bytes{data: res_seg.ok::*u8, len: str_len(res_seg.ok)};
+        s.segment = str_view(res_seg.ok);
     }
     val err_segname_written: err[Fail] = name16(?out.segname[0], s.segment.data, s.segment.len);
     if (sel err_segname_written.err) { ret out_dnit(?out, err_segname_written.err); }
@@ -3055,8 +3269,7 @@ fun symbol_out(b: *Build, k: usize) err[Fail] {
     or (sel d.common) {
         if (!ext)                                                                { ret err[Fail].err{fail.unsupported("Mach-O has no local common symbol")}; }
         if (d.common.align == 0 || (d.common.align & (d.common.align - 1)) != 0) { ret err[Fail].err{fail.malformed("common alignment is not a power of two")}; }
-        var shift: u16 = 0;
-        for ((1::u64 << shift::u64) < d.common.align) { shift = shift + 1; }
+        val shift: u16 = ctz(d.common.align)::u16;
         if (shift > 15) { ret err[Fail].err{fail.overflow("common alignment is wider than its field")}; }
         e.type  = e.type | tables.N_UNDF.value::u8;
         e.value = d.common.size;
@@ -3108,7 +3321,7 @@ fun placed_in(b: *Build, k: Id[object.Symbol]) res[Place, Fail] {
 # push a plain relocation record of key `k` at `address` of `out`, naming
 # symbol `symbolnum` when `external` or the section of that number otherwise,
 # and mark the section as holding external or local records
-fun record(b: *Build, out: *Out, address: u64, symbolnum: u32, external: bool, k: u32) err[Fail] {
+fun record(out: *Out, address: u64, symbolnum: u32, external: bool, k: u32) err[Fail] {
     if (address > 0xffff_ffff || (address & tables.R_SCATTERED.value) != 0) { ret err[Fail].err{fail.overflow("relocation offset is wider than its field")}; }
     var ext: u8 = 0;
     var pc:  u8 = 0;
@@ -3147,7 +3360,7 @@ fun absolute_out(b: *Build, r: *object.Reloc) err[Fail] {
     if (sel res_value.err) { ret err[Fail].err{res_value.err}; }
     val err_site_inserted: err[Fail] = engine.insert(res_targeting.ok, ?site, res_value.ok);
     if (sel err_site_inserted.err) { ret err_site_inserted; }
-    ret record(b, o, r.offset, tables.R_ABS.value::u32, false, res_targeting.ok.key);
+    ret record(o, r.offset, tables.R_ABS.value::u32, false, res_targeting.ok.key);
 }
 
 # write neutral relocation `i`: its records, and its field patched as its
@@ -3180,9 +3393,9 @@ fun reloc_out(b: *Build, i: usize) err[Fail] {
         if (sub == 0 || tgt == 0) { ret err[Fail].err{fail.unsupported("a difference names a symbol the format writes as its section")}; }
         val err_put_addend: err[Fail] = engine.put_addend(res_targeting.ok, ?site, r.addend);
         if (sel err_put_addend.err) { ret err_put_addend; }
-        val err_record: err[Fail] = record(b, out, r.offset, sub - 1, true, res_difference_of.ok.minus.key);
+        val err_record: err[Fail] = record(out, r.offset, sub - 1, true, res_difference_of.ok.minus.key);
         if (sel err_record.err) { ret err_record; }
-        ret record(b, out, r.offset, tgt - 1, true, res_targeting.ok.key);
+        ret record(out, r.offset, tgt - 1, true, res_targeting.ok.key);
     }
     if (sel res_targeting.ok.write.resolved) { ret resolved_out(b, r, r.target.symbol, out, res_targeting.ok); }
     val k:     u32  = b.perm.data[r.target.symbol.index::usize];
@@ -3199,14 +3412,14 @@ fun reloc_out(b: *Build, i: usize) err[Fail] {
                 val lo: i64 = -(1::i64 << (ADDEND_BITS - 1)::i64);
                 val hi: i64 = (1::i64 << (ADDEND_BITS - 1)::i64) - 1;
                 if (r.addend < lo || r.addend > hi) { ret err[Fail].err{fail.valued(fail.overflow("addend is wider than an ADDEND record holds"), r.addend::i128)}; }
-                val err_record: err[Fail] = record(b, out, r.offset, (r.addend:~u64 & ((1::u64 << ADDEND_BITS::u64) - 1))::u32, false, res_targeting.ok.addend.partner.keys[0]);
+                val err_record: err[Fail] = record(out, r.offset, (r.addend:~u64 & ((1::u64 << ADDEND_BITS::u64) - 1))::u32, false, res_targeting.ok.addend.partner.keys[0]);
                 if (sel err_record.err) { ret err_record; }
             }
         }
         or {
             if (r.addend != 0) { ret err[Fail].err{fail.about(fail.unsupported("the record carries no addend"), res_targeting.ok.name)}; }
         }
-        ret record(b, out, r.offset, k - 1, true, res_targeting.ok.key);
+        ret record(out, r.offset, k - 1, true, res_targeting.ok.key);
     }
     # a symbol the format has no entry for is written as its section, the
     # field holding what the row computes for its address, through the row
@@ -3221,7 +3434,7 @@ fun reloc_out(b: *Build, i: usize) err[Fail] {
     if (sel res_value.err) { ret err[Fail].err{res_value.err}; }
     val err_site_inserted: err[Fail] = engine.insert(pr, ?site, res_value.ok);
     if (sel err_site_inserted.err) { ret err_site_inserted; }
-    ret record(b, out, r.offset, res_placed_in.ok.section.index + 1, false, pr.key);
+    ret record(out, r.offset, res_placed_in.ok.section.index + 1, false, pr.key);
 }
 
 # a section offset its row writes from its section's start: the set's
@@ -3240,9 +3453,9 @@ fun started_out(b: *Build, r: *object.Reloc, target: Id[object.Symbol], out: *Ou
     var site:           Site      = Site{file: "section", section: "section", data: sink.data(?out.bytes), size: out.size, offset: r.offset, order: b.order};
     val err_put_addend: err[Fail] = engine.put_addend(opt_difference_in.some.plus, ?site, r.addend);
     if (sel err_put_addend.err) { ret err_put_addend; }
-    val err_record: err[Fail] = record(b, out, r.offset, start - 1, true, opt_difference_in.some.minus.key);
+    val err_record: err[Fail] = record(out, r.offset, start - 1, true, opt_difference_in.some.minus.key);
     if (sel err_record.err) { ret err_record; }
-    ret record(b, out, r.offset, tgt - 1, true, opt_difference_in.some.plus.key);
+    ret record(out, r.offset, tgt - 1, true, opt_difference_in.some.plus.key);
 }
 
 # a relocation its row resolves in place: the value the row computes from the
@@ -3462,9 +3675,8 @@ fun option_bytes(b: *Build, d: *Directive, out: *Sink) err[Fail] {
 fun model_section(b: *Build, n: usize, seg: *model.Segment) err[Fail] {
     val out:   *Out            = ?b.outs.data[n];
     val sec:   *object.Section = object.section_at(b.o, Id[object.Section]{index: n::u32});
-    var shift: u32             = 0;
-    for ((1::u64 << shift::u64) < sec.align) { shift = shift + 1; }
-    var s: model.Section = model.Section{
+    val shift: u32             = ctz(sec.align)::u32;
+    var s:     model.Section   = model.Section{
         sectname:  out.sectname,
         segname:   out.segname,
         addr:      out.addr,
@@ -3506,10 +3718,15 @@ fun push_extent(b: *Build, e: Extent) err[Fail] {
     ret err[Fail].ok{};
 }
 
-# add a blob of command `cmd` to the model and its extent after the others
+# add a blob of command `cmd` to the model and its extent after the others.
+# the data is the model's from the call on, released here when the blob table
+# does not take it
 fun push_blob(b: *Build, cmd: Id[Command], part: model.Part, data: model.Data) err[Fail] {
     val res_blobs_pushed: res[Id[model.Blob], Fail] = table.push[model.Blob](?b.m.blobs, model.Blob{command: cmd, part: part, data: data, gaps: vector.init[model.Gap](b.a)});
-    if (sel res_blobs_pushed.err) { ret err[Fail].err{res_blobs_pushed.err}; }
+    if (sel res_blobs_pushed.err) {
+        var held: model.Data = data;
+        ret fail.kept(err[Fail].err{res_blobs_pushed.err}, model.data_dnit(?held));
+    }
     ret push_extent(b, Extent.blob{res_blobs_pushed.ok});
 }
 
@@ -3547,17 +3764,24 @@ fun data_in_code_out(b: *Build) err[Fail] {
             k     = k - 1;
         }
     }
-    val err_pushed: err[Fail] = push_blob(b, b.dic_cmd, model.Part.data{}, model.Data.data_in_code{t});
-    if (sel err_pushed.err) {
-        val err_dropped: err[Fail] = vectors.dnit[DataInCode](?t);
-        ret err_pushed;
-    }
-    ret err[Fail].ok{};
+    ret push_blob(b, b.dic_cmd, model.Part.data{}, model.Data.data_in_code{t});
+}
+
+# zero bytes up to the next pointer boundary of the file from `cursor`, the
+# offset past the last extent from the end of the load commands, which
+# advances past them
+fun aligned_out(b: *Build, cursor: *u64) err[Fail] {
+    val a:   u64 = b.cls.addr::u64;
+    val pad: u64 = (a - (b.base + @cursor) % a) % a;
+    if (pad == 0) { ret err[Fail].ok{}; }
+    @cursor = @cursor + pad;
+    ret zeros_out(b, pad);
 }
 
 # the file after the load commands: each section's bytes at its address,
-# zeros between them, the relocation records, the hints, the symbols and
-# the strings
+# zeros between them, then the relocation records, the hints, the data in
+# code, the symbols and the strings, each table of records at a pointer
+# boundary
 fun extents_out(b: *Build) err[Fail] {
     var cursor: u64   = 0;
     var n:      usize = 0;
@@ -3573,11 +3797,14 @@ fun extents_out(b: *Build) err[Fail] {
         if (sel err_push_extent.err) { ret err_push_extent; }
         cursor = out.addr + out.size;
     }
+    val err_relocs_aligned: err[Fail] = aligned_out(b, ?cursor);
+    if (sel err_relocs_aligned.err) { ret err_relocs_aligned; }
     n = 0;
     for (n < b.nsec) {
         val out: *Out = ?b.outs.data[n];
         n = n + 1;
         if (table.count[Reloc](?out.relocs) == 0) { cnt; }
+        cursor = cursor + table.count[Reloc](?out.relocs)::u64 * RECORD_SIZE;
         val err_push_extent: err[Fail] = push_extent(b, Extent.relocs{SectionRef{command: b.seg_cmd, index: (n - 1)::u32}});
         if (sel err_push_extent.err) { ret err_push_extent; }
     }
@@ -3587,11 +3814,17 @@ fun extents_out(b: *Build) err[Fail] {
         if (sel res_held.err) { ret err[Fail].err{res_held.err}; }
         val err_push_blob: err[Fail] = push_blob(b, b.hint_cmd, model.Part.data{}, model.Data.raw{Raw{bytes: res_held.ok, why: Why.opaque{}}});
         if (sel err_push_blob.err) { ret err_push_blob; }
+        cursor = cursor + d.len::u64;
     }
     if (vector.length[Dice](?b.dices) != 0) {
+        val err_dice_aligned: err[Fail] = aligned_out(b, ?cursor);
+        if (sel err_dice_aligned.err) { ret err_dice_aligned; }
+        cursor = cursor + vector.length[Dice](?b.dices)::u64 * RECORD_SIZE;
         val err_data_in_code_out: err[Fail] = data_in_code_out(b);
         if (sel err_data_in_code_out.err) { ret err_data_in_code_out; }
     }
+    val err_symbols_aligned: err[Fail] = aligned_out(b, ?cursor);
+    if (sel err_symbols_aligned.err) { ret err_symbols_aligned; }
     val err_named: err[Fail] = strings_out(b);
     if (sel err_named.err) { ret err_named; }
     var syms: Table[Nlist] = table.init[Nlist](b.a);
@@ -3603,10 +3836,7 @@ fun extents_out(b: *Build) err[Fail] {
         }
     }
     val err_push_blob: err[Fail] = push_blob(b, b.sym_cmd, model.Part.symbols{}, model.Data.symbols{syms});
-    if (sel err_push_blob.err) {
-        val err_dropped: err[Fail] = table.dnit[Nlist](?syms);
-        ret err_push_blob;
-    }
+    if (sel err_push_blob.err) { ret err_push_blob; }
     ret push_blob(b, b.sym_cmd, model.Part.strings{}, model.Data.strings{b.strings});
 }
 
@@ -3683,12 +3913,8 @@ pub fun cpu_of(ar: *Arch, ts: *Vector[Trait], caps: u32) res[Cpu, Fail] {
 fun header_out(b: *Build) err[Fail] {
     val res_cpu: res[Cpu, Fail] = cpu_of(b.target.arch, ?b.o.traits, b.caps);
     if (sel res_cpu.err) { ret err[Fail].err{res_cpu.err}; }
-    var flags: u32   = b.flags;
-    var n:     usize = 0;
-    for (n < b.nsec) {
-        if (object.section_at(b.o, Id[object.Section]{index: n::u32}).disposition == ?section.SPLIT) { flags = flags | tables.MH_SUBSECTIONS_VIA_SYMBOLS.value::u32; }
-        n = n + 1;
-    }
+    var flags: u32 = b.flags;
+    if (subsectioned(b.o)) { flags = flags | tables.MH_SUBSECTIONS_VIA_SYMBOLS.value::u32; }
     var magic: u32 = tables.MH_MAGIC.value::u32;
     if (b.cls.addr == 8) { magic = tables.MH_MAGIC_64.value::u32; }
     b.m.header = model.Header{

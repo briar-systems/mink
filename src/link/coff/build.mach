@@ -1,0 +1,533 @@
+# the PE image being built, which the image writer and its tables share
+#
+# the writer builds the model of one image from the layout and relocated
+# records. each table finds where layout put what it reserved, lays the pieces
+# that take the place of an output section's bytes and states its data
+# directories. this module holds the image being built, those places and those
+# pieces.
+
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+
+use mink.base.checked;
+use mink.base.fail;
+use mink.base.fail.Fail;
+use mink.base.fail.Location;
+use mink.base.intern.Name;
+use mink.base.store.Bytes;
+use mink.base.store.Held;
+use mink.base.store.Raw;
+use mink.base.store.Why;
+use mink.base.table;
+use mink.base.table.Id;
+use mink.base.table.Table;
+use mink.base.vectors;
+use mink.bytes.reader.LITTLE;
+use mink.bytes.sink;
+use mink.bytes.sink.Sink;
+use mink.bytes.strtab.Strtab;
+use mink.catalog.arch;
+use mink.catalog.arch.Arch;
+use mink.catalog.format;
+use mink.catalog.output;
+use mink.catalog.output.Kind;
+use mink.format.coff.model.model;
+use mink.format.coff.model.model.Body;
+use mink.format.coff.model.model.Coff;
+use mink.format.coff.model.model.DataDirectory;
+use mink.format.coff.model.model.ImageShape;
+use mink.format.coff.model.model.Piece;
+use mink.format.coff.model.tables;
+use mink.format.coff.model.tables.Constant;
+use mink.link.boundary.Anchor;
+use mink.link.coff.forward.FAST_FORWARDS;
+use mink.link.coff.forward.FORWARD_SIZE;
+use mink.link.coff.forward.Forwards;
+use mink.link.coff.forward.forward_index;
+use mink.link.image.Image;
+use mink.link.layout;
+use mink.link.layout.Merged;
+use mink.link.layout.Placed;
+use mink.link.layout.Spot;
+use mink.link.reserve;
+use mink.link.reserve.Reservation;
+use mink.link.resolve;
+
+# an optional header layout and what an image of it states by its address
+# width
+# ---
+# shape:           the layout
+# characteristics: the file characteristics an image of it states
+# randomized:      the DLL characteristics beyond dynamic base an image of it
+#                  the loader may place anywhere states
+# based:           the base relocation type of an address of its width
+pub rec Width {
+    shape:           *ImageShape;
+    characteristics: u64;
+    randomized:      u64;
+    based:           *Constant;
+}
+
+# a 64-bit image is large address aware
+val WIDTH_COUNT: usize              = 2;
+val WIDTHS:      [WIDTH_COUNT]Width = [WIDTH_COUNT]Width{
+    Width{shape: ?model.PE32, characteristics: tables.IMAGE_FILE_32BIT_MACHINE.value, randomized: 0, based: ?tables.IMAGE_REL_BASED_HIGHLOW},
+    Width{
+        shape:           ?model.PE32PLUS,
+        characteristics: tables.IMAGE_FILE_LARGE_ADDRESS_AWARE.value,
+        randomized:      tables.IMAGE_DLLCHARACTERISTICS_HIGH_ENTROPY_VA.value,
+        based:           ?tables.IMAGE_REL_BASED_DIR64,
+    },
+};
+
+# the data directories every PE linker writes, the last of them reserved
+pub val DIRECTORIES: usize = 16;
+
+# the image being built
+# ---
+# a:        the allocator, borrowed
+# img:      the image record
+# width:    its optional header layout
+# machine:  the architecture's COFF machine
+# m:        the model
+# base:     the image base
+# file:     the file alignment
+# align:    the section alignment
+# size:     the bytes the headers take
+# end:      the end of the last section in memory, an address
+# tail:     the end of the last section's bytes in the file
+# reloc:    the output section of .reloc, none in an image at a fixed address
+# dirs:     the data directories by their index, each zero until what it
+#           names is laid
+# tiles:    where each piece the writer lays in place of an output
+#           section's bytes lies, by output section and offset
+# pieces:   those pieces, until a section takes them
+# names:    the string table of the section names a header cannot hold
+# long:     the sections whose names lie in it
+# forwards: the fast-forward sequences of an ARM64EC image, none for any other
+pub rec Build {
+    a:        *A.Allocator;
+    img:      *Image;
+    width:    *Width;
+    machine:  u16;
+    m:        Coff;
+    base:     u64;
+    file:     u64;
+    align:    u64;
+    size:     u64;
+    end:      u64;
+    tail:     u64;
+    reloc:    opt[Id[Merged]];
+    dirs:     [DIRECTORIES]DataDirectory;
+    tiles:    Vector[Tile];
+    pieces:   Table[Piece];
+    names:    Strtab;
+    long:     Vector[Long];
+    forwards: Forwards;
+}
+
+# a section whose name lies in the string table
+# ---
+# section: the section
+# name:    its name there
+pub rec Long {
+    section: Id[model.Section];
+    name:    Id[Name];
+}
+
+# a piece the writer lays in an output section in place of its bytes
+# ---
+# merged: the output section
+# offset: where in it the piece starts
+# size:   the bytes it takes
+# piece:  its index among the pieces
+pub rec Tile {
+    merged: Id[Merged];
+    offset: u64;
+    size:   u64;
+    piece:  u32;
+}
+
+# the optional header layout of an image for `a`, the one as wide as its
+# addresses
+# ---
+# a:   the architecture
+# ret: the layout, or a refusal where PE has none as wide
+pub fun width_of(a: *Arch) res[*Width, Fail] {
+    val opt_bytes: opt[u8] = arch.pointer_bytes(a);
+    if (sel opt_bytes.none) { ret res[*Width, Fail].err{fail.about(fail.unsupported("the architecture states no address width"), a.name)}; }
+    var i: usize = 0;
+    for (i < WIDTH_COUNT) {
+        if (WIDTHS[i].shape.addr == opt_bytes.some::usize) { ret res[*Width, Fail].ok{?WIDTHS[i]}; }
+        i = i + 1;
+    }
+    ret res[*Width, Fail].err{fail.about(fail.unsupported("PE has no image layout as wide as the architecture's addresses"), a.name)};
+}
+
+# whether the loader may place an image of kind `k` anywhere, so it holds
+# base relocations
+# ---
+# k:   the output kind
+# ret: whether it does
+pub fun relocatable(k: *Kind) bool {
+    ret output.has(k, output.PIC);
+}
+
+# whether output section `m` is a section of the image: loaded, and holding a
+# byte
+# ---
+# m:   the output section
+# ret: whether it is
+pub fun kept(m: *Merged) bool {
+    ret sel m.segment.some && m.size != 0;
+}
+
+# the offset of `address` from the image base, which a 32-bit field holds
+# ---
+# b:       the image being built
+# address: an address of the image
+# record:  what names it in a failure
+# index:   which of them
+# ret:     the offset, or a refusal outside those 4 GiB
+pub fun rva_of(b: *Build, address: u64, record: str, index: u64) res[u32, Fail] {
+    if (address < b.base || address - b.base > 0xffff_ffff) {
+        ret res[u32, Fail].err{fail.valued(fail.in_indexed(fail.overflow("an address lies outside the 4 GiB above the image base"), record, index), address::i128)};
+    }
+    ret res[u32, Fail].ok{(address - b.base)::u32};
+}
+
+# `v` as the 32-bit count a section header holds
+# ---
+# v:      the count
+# record: what names it in a failure
+# index:  which of them
+# ret:    the count, or a refusal past 4 GiB
+pub fun narrow(v: u64, record: str, index: u64) res[u32, Fail] {
+    if (v > 0xffff_ffff) { ret res[u32, Fail].err{fail.valued(fail.in_indexed(fail.overflow("a section passes the 4 GiB its header counts"), record, index), v::i128)}; }
+    ret res[u32, Fail].ok{v::u32};
+}
+
+# `n` zero bytes the model holds
+# ---
+# b:   the image being built
+# n:   how many
+# ret: the bytes, or why they were not made
+pub fun zeros(b: *Build, n: u64) res[Held, Fail] {
+    var z:         Sink            = sink.init(b.a, LITTLE);
+    val err_zeros: err[Fail]       = sink.zeros(?z, n::usize);
+    var res_held:  res[Held, Fail] = res[Held, Fail].err{fail.internal("the zeros were not made")};
+    if (sel err_zeros.ok) { res_held = model.own(?b.m, sink.data(?z), sink.len(?z)); }
+    val err_release: err[Fail] = sink.dnit(?z);
+    if (sel err_zeros.err)   { ret res[Held, Fail].err{err_zeros.err}; }
+    if (sel res_held.err)    { ret res_held; }
+    if (sel err_release.err) { ret res[Held, Fail].err{err_release.err}; }
+    ret res_held;
+}
+
+# the table the image reserved measured by `key`, none when it reserved none
+# ---
+# img: the image
+# key: the measure of the table
+# ret: its reservation
+pub fun measured_of(img: *Image, key: *reserve.Measure) opt[Id[Reservation]] {
+    var i: usize = 0;
+    for (i < table.count[Reservation](?img.reserved.tables)) {
+        val opt_measure: opt[*reserve.Measure] = table.at[Reservation](?img.reserved.tables, table.nth[Reservation](i)).measure;
+        if (sel opt_measure.some && opt_measure.some == key) { ret opt[Id[Reservation]].some{table.nth[Reservation](i)}; }
+        i = i + 1;
+    }
+    ret opt[Id[Reservation]].none{};
+}
+
+# where layout put the reserved table `t`, which lies in an output section
+# ---
+# img: the laid out image
+# t:   the reservation
+# ret: its output section and offset, or an internal failure
+pub fun placed_of(img: *Image, t: Id[Reservation]) res[Placed, Fail] {
+    if (t.index::usize >= vector.length[Spot](?img.layout.tables)) { ret res[Placed, Fail].err{fail.internal("a reserved table was never placed")}; }
+    val sp: Spot = img.layout.tables.data[t.index::usize];
+    if (!sel sp.section) { ret res[Placed, Fail].err{fail.internal("a table the image fills lies in no output section")}; }
+    ret res[Placed, Fail].ok{sp.section};
+}
+
+# `n` zeros after the pieces `tiles`, none when `n` is zero
+# ---
+# b:     the image being built
+# tiles: the pieces of a section
+# n:     how many zeros
+# ret:   nothing, or why they were not added
+pub fun padding(b: *Build, tiles: *Table[Piece], n: u64) err[Fail] {
+    if (n == 0) { ret err[Fail].ok{}; }
+    val res_zeros: res[Held, Fail] = zeros(b, n);
+    if (sel res_zeros.err) { ret err[Fail].err{res_zeros.err}; }
+    val res_tiles_pushed: res[Id[Piece], Fail] = table.push[Piece](tiles, Piece.raw{Raw{bytes: res_zeros.ok, why: Why.opaque{}}});
+    if (sel res_tiles_pushed.err) { ret err[Fail].err{res_tiles_pushed.err}; }
+    ret err[Fail].ok{};
+}
+
+# the order of two 32-bit words, ascending
+# ---
+# x:   one word
+# y:   the other
+# ret: -1, 0 or 1
+pub fun order_u32(x: u32, y: u32) i64 {
+    if (x < y) { ret -1; }
+    if (x > y) { ret 1; }
+    ret 0;
+}
+
+# the COFF machine of architecture `a`
+# ---
+# a:   the architecture
+# ret: the machine, or a refusal where COFF has none
+pub fun machine_of(a: *Arch) res[u16, Fail] {
+    val opt_code: opt[*arch.Code] = arch.code(a, ?format.COFF);
+    if (sel opt_code.none) { ret res[u16, Fail].err{fail.about(fail.unsupported("the architecture has no COFF machine"), a.name)}; }
+    ret res[u16, Fail].ok{opt_code.some.fields[0].value::u16};
+}
+
+# the machine an image for `a` states in its file header: the machine of the
+# architecture it joins where it joins one, as an ARM64EC image states
+# AMD64 so a loader that knows no ARM64EC loads it as x64, else its own
+# ("ARM64EC binaries", overview of ARM64EC ABI conventions)
+# ---
+# a:   the architecture
+# ret: the machine, or a refusal where COFF has none
+pub fun header_machine(a: *Arch) res[u16, Fail] {
+    val opt_joins: opt[*Arch] = a.joins;
+    if (sel opt_joins.some) { ret machine_of(opt_joins.some); }
+    ret machine_of(a);
+}
+
+# the offset from the image base of the `size` bytes at `at`, all of which
+# lie in the 4 GiB above it
+# ---
+# b:      the image being built
+# at:     where the bytes lie
+# size:   how many
+# record: what names them in a failure
+# ret:    the offset, or a refusal past 4 GiB
+pub fun spanned(b: *Build, at: Placed, size: u64, record: str) res[u32, Fail] {
+    val l:         Location       = Location{record: record};
+    val res_start: res[u64, Fail] = checked.add(l, table.at[Merged](?b.img.layout.merged, at.merged).address, at.offset);
+    if (sel res_start.err) { ret res[u32, Fail].err{res_start.err}; }
+    val res_end: res[u64, Fail] = checked.add(l, res_start.ok, size);
+    if (sel res_end.err) { ret res[u32, Fail].err{res_end.err}; }
+    val res_last: res[u32, Fail] = rva_of(b, res_end.ok, record, 0);
+    if (sel res_last.err) { ret res_last; }
+    ret rva_of(b, res_start.ok, record, 0);
+}
+
+# the bytes `out` holds, which `w` wrote, as a piece at `offset` of the
+# output section `merged` that takes `size` bytes, nothing when it is empty
+# ---
+# b:      the image being built
+# out:    the bytes, released here
+# w:      what writing them gave
+# merged: the output section
+# offset: where in it they start
+# size:   the bytes they were measured to take
+# ret:    nothing, or why the image was refused
+pub fun raw_tile(b: *Build, out: *Sink, w: err[Fail], merged: Id[Merged], offset: u64, size: u64) err[Fail] {
+    var res_held: res[Held, Fail] = res[Held, Fail].err{fail.internal("the table was not written")};
+    if (sel w.ok) {
+        if (sink.len(out)::u64 != size) { res_held = res[Held, Fail].err{fail.internal("a table is not the size it was measured to be")}; }
+        or                              { res_held = model.own(?b.m, sink.data(out), sink.len(out)); }
+    }
+    val err_rel: err[Fail] = sink.dnit(out);
+    if (sel w.err)        { ret w; }
+    if (sel res_held.err) { ret err[Fail].err{res_held.err}; }
+    if (sel err_rel.err)  { ret err_rel; }
+    if (size == 0)        { ret err[Fail].ok{}; }
+    ret tile(b, merged, offset, size, Piece.raw{Raw{bytes: res_held.ok, why: Why.opaque{}}});
+}
+
+# lay the piece `p` of `size` bytes at `offset` of the output section
+# `merged`, which the build releases when no section takes it
+# ---
+# b:      the image being built
+# merged: the output section
+# offset: where in it the piece starts
+# size:   the bytes it takes
+# p:      the piece, owned by the build from here
+# ret:    nothing, or why it was not added
+pub fun tile(b: *Build, merged: Id[Merged], offset: u64, size: u64, p: Piece) err[Fail] {
+    var held:              Piece                = p;
+    val res_pieces_pushed: res[Id[Piece], Fail] = table.push[Piece](?b.pieces, held);
+    if (sel res_pieces_pushed.err) {
+        val err_dropped: err[Fail] = model.piece_dnit(?held);
+        ret err[Fail].err{res_pieces_pushed.err};
+    }
+    val err_tiles_pushed: err[Fail] = vectors.push[Tile](?b.tiles, Tile{merged: merged, offset: offset, size: size, piece: res_pieces_pushed.ok.index});
+    if (sel err_tiles_pushed.err) { ret err[Fail].err{err_tiles_pushed.err}; }
+    ret err[Fail].ok{};
+}
+
+# tiles by output section, then by where they start in it
+# ---
+# x:   one tile
+# y:   the other
+# ret: -1, 0 or 1
+pub fun order_tile(x: *Tile, y: *Tile) i64 {
+    if (x.merged.index != y.merged.index) { ret order_u32(x.merged.index, y.merged.index); }
+    if (x.offset < y.offset)              { ret -1; }
+    if (x.offset > y.offset)              { ret 1; }
+    ret 0;
+}
+
+# whether the writer lays a piece in output section `id`
+# ---
+# b:   the image being built, its tiles sorted
+# id:  the output section
+# ret: whether it does
+pub fun tiled(b: *Build, id: Id[Merged]) bool {
+    val opt_first_tile: opt[usize] = first_tile(b, id);
+    ret sel opt_first_tile.some;
+}
+
+# the first tile of output section `id`, none when it has none
+fun first_tile(b: *Build, id: Id[Merged]) opt[usize] {
+    val n:  usize = vector.length[Tile](?b.tiles);
+    var lo: usize = 0;
+    var hi: usize = n;
+    for (lo < hi) {
+        val mid: usize = lo + (hi - lo) / 2;
+        if (b.tiles.data[mid].merged.index < id.index) { lo = mid + 1; }
+        or                                             { hi = mid; }
+    }
+    if (lo < n && b.tiles.data[lo].merged.index == id.index) { ret opt[usize].some{lo}; }
+    ret opt[usize].none{};
+}
+
+# the bytes of output section `m`, `raw` in the file: the pieces the writer
+# lays in it where they lie, the relocated bytes between them, then zeros
+# ---
+# b:   the image being built, its tiles sorted
+# id:  the output section, which holds a tile
+# m:   its record
+# raw: the bytes it takes in the file
+# ret: the section's body, or why the image was refused
+pub fun tiled_body(b: *Build, id: Id[Merged], m: *Merged, raw: u64) res[Body, Fail] {
+    var tiles:        Table[Piece] = table.init[Piece](b.a);
+    val err_tiles_of: err[Fail]    = tiles_of(b, id, m, ?tiles);
+    var err_pad:      err[Fail]    = err_tiles_of;
+    if (sel err_tiles_of.ok) { err_pad = padding(b, ?tiles, raw - m.size); }
+    if (sel err_pad.err) {
+        val err_dropped: err[Fail] = model.pieces_dnit(?tiles);
+        ret res[Body, Fail].err{err_pad.err};
+    }
+    ret res[Body, Fail].ok{Body.tiled{tiles}};
+}
+
+# the bytes of output section `m`, `id`, into `out`: the pieces laid in it,
+# taken from the build, and the relocated bytes between them
+fun tiles_of(b: *Build, id: Id[Merged], m: *Merged, out: *Table[Piece]) err[Fail] {
+    val opt_start: opt[usize] = first_tile(b, id);
+    if (sel opt_start.none) { ret err[Fail].err{fail.internal("an output section the writer lays pieces in holds none")}; }
+    var cursor: u64   = 0;
+    var i:      usize = opt_start.some;
+    for (i < vector.length[Tile](?b.tiles) && b.tiles.data[i].merged.index == id.index) {
+        val t: Tile = b.tiles.data[i];
+        i = i + 1;
+        if (t.offset < cursor || t.size > m.size || t.offset > m.size - t.size) { ret err[Fail].err{fail.internal("a table the writer lays overlaps what lies before it")}; }
+        val err_between: err[Fail] = between(b, m, cursor, t.offset, out);
+        if (sel err_between.err) { ret err_between; }
+        val slot:           *Piece               = table.at[Piece](?b.pieces, table.nth[Piece](t.piece::usize));
+        val res_out_pushed: res[Id[Piece], Fail] = table.push[Piece](out, @slot);
+        if (sel res_out_pushed.err) { ret err[Fail].err{res_out_pushed.err}; }
+        @slot  = Piece.raw{Raw{bytes: Held.borrowed{Bytes{data: nil, len: 0}}, why: Why.opaque{}}};
+        cursor = t.offset + t.size;
+    }
+    ret between(b, m, cursor, m.size, out);
+}
+
+# the relocated bytes of output section `m` from `from` to `to` as a piece
+# into `out`, nothing when they are empty
+fun between(b: *Build, m: *Merged, from: u64, to: u64, out: *Table[Piece]) err[Fail] {
+    if (to == from) { ret err[Fail].ok{}; }
+    val rel:   *Vector[u8] = ?b.img.relocated.bytes;
+    val start: u64         = m.offset + from;
+    if (start > vector.length[u8](rel)::u64 || to - from > vector.length[u8](rel)::u64 - start) {
+        ret err[Fail].err{fail.internal("an output section lies past the relocated bytes")};
+    }
+    val res_out_pushed: res[Id[Piece], Fail] = table.push[Piece](out, Piece.raw{Raw{bytes: Held.borrowed{Bytes{data: ?rel.data[start::usize], len: (to - from)::usize}}, why: Why.opaque{}}});
+    if (sel res_out_pushed.err) { ret err[Fail].err{res_out_pushed.err}; }
+    ret err[Fail].ok{};
+}
+
+# the address of the link name `nm`, `missing` when the image gives it none
+# ---
+# img:     the laid out image
+# nm:      the link name
+# missing: the failure to give where it has no address
+# ret:     the address, or `missing`
+pub fun address_of(img: *Image, nm: Id[Name], missing: Fail) res[u64, Fail] {
+    val opt_bound: opt[resolve.Won] = resolve.bound(img.resolved, nm);
+    if (sel opt_bound.some) {
+        if (resolve.library(img.resolved, opt_bound.some.binding.input)) { ret res[u64, Fail].err{missing}; }
+        val opt_value_of: opt[u64] = layout.value_of(img.layout, opt_bound.some.binding.input, opt_bound.some.binding.symbol);
+        if (sel opt_value_of.none) { ret res[u64, Fail].err{missing}; }
+        ret res[u64, Fail].ok{opt_value_of.some};
+    }
+    val opt_linked_value: opt[u64] = layout.linked_value(img.layout, img.resolved, nm);
+    if (sel opt_linked_value.none) { ret res[u64, Fail].err{missing}; }
+    ret res[u64, Fail].ok{opt_linked_value.some};
+}
+
+# the address of the reserved table `t`
+# ---
+# img: the laid out image
+# t:   the reservation
+# ret: the address, or an internal failure
+pub fun table_address(img: *Image, t: Id[Reservation]) res[u64, Fail] {
+    val res_placed_of: res[Placed, Fail] = placed_of(img, t);
+    if (sel res_placed_of.err) { ret res[u64, Fail].err{res_placed_of.err}; }
+    ret checked.add(Location{record: "reserved table"}, table.at[Merged](?img.layout.merged, res_placed_of.ok.merged).address, res_placed_of.ok.offset);
+}
+
+# the address of the table anchored by `key`, none where the image reserved
+# none
+# ---
+# img: the laid out image
+# key: the anchor
+# ret: the address, or why it has none
+pub fun anchored_address(img: *Image, key: *Anchor) res[opt[u64], Fail] {
+    val opt_anchored: opt[Id[Reservation]] = reserve.anchored(img.reserved, key);
+    if (sel opt_anchored.none) { ret res[opt[u64], Fail].ok{opt[u64].none{}}; }
+    val res_table_address: res[u64, Fail] = table_address(img, opt_anchored.some);
+    if (sel res_table_address.err) { ret res[opt[u64], Fail].err{res_table_address.err}; }
+    ret res[opt[u64], Fail].ok{opt[u64].some{res_table_address.ok}};
+}
+
+# the address of the fast-forward sequences
+# ---
+# img: the laid out image
+# ret: the address, or an internal failure where none were reserved
+pub fun forwards_address(img: *Image) res[u64, Fail] {
+    val opt_measured_of: opt[Id[Reservation]] = measured_of(img, ?FAST_FORWARDS);
+    if (sel opt_measured_of.none) { ret res[u64, Fail].err{fail.internal("the fast-forward sequences were never reserved")}; }
+    ret table_address(img, opt_measured_of.some);
+}
+
+# the fast-forward sequence an emulated caller enters the native function at
+# `address` through, the address itself where none enters it
+# ---
+# b:       the image being built
+# address: a native function's address
+# ret:     the sequence's address, or `address`
+pub fun forwarded(b: *Build, address: u64) res[u64, Fail] {
+    val opt_forward_index: opt[usize] = forward_index(?b.forwards, address);
+    if (sel opt_forward_index.none) { ret res[u64, Fail].ok{address}; }
+    val res_start: res[u64, Fail] = forwards_address(b.img);
+    if (sel res_start.err) { ret res_start; }
+    ret res[u64, Fail].ok{res_start.ok + opt_forward_index.some::u64 * FORWARD_SIZE};
+}

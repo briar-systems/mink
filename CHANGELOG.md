@@ -9,6 +9,124 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-22
+
+mink 0.11.0 comes out of a review of the whole linker and object library. It fixes many links that failed or produced wrong images, mostly in Mach-O, COFF, RISC-V and wasm, and it moves to std 11. The library's API changes in the places listed first, and some links that used to succeed are now refused. `mach` stays `^8`.
+
+### Breaking
+
+- mink requires std `^11.0.0`, with yaml `^0.2.0`, deflate `^0.2.0`, zstd `^0.2.0` and crypto `^0.31.0`. File handles in the API are `std.io.stream.File`.
+- A variable is described in the scope that declares it. `debug.Site`, `Debug.sites`, `Debug.inlined`, `object.Inlined` and `Subprogram.inlined` are replaced by `debug.Scope` with `ScopeKind.block` or `.inlined`, `Debug.scopes`, `object.Scoped`, `Debug.scoped` and `Subprogram.scoped`. `debug.Variable` gains `scope` and `origin`, both none for a zeroed one.
+- `contract.Codec.write` and `contract.Neutral.from` are `opt`, none for a format mink only reads. Wrap your function in `opt[...].some{}`, call `contract.write` in place of `codec.write`, and use `takes(neutral, kind)` in place of the removed `contract.converts`.
+- A conversion states what it carries. `contract.Kinds.rows` is `*contract.Converted{kind, carries: object.Parts}`, and `contract.Carry`, `Neutral.ct` and `Neutral.bridges` are removed, their bits now being `object.CT` and `object.BRIDGES`.
+- `object.exported` takes an `Exports` value (`directed`, `renamed` or `named`) in place of `by_name: bool`, where `false` was `directed` and `true` was `named`. A wasm export directive's `text` is the export name and its `symbol` names what is exported.
+- `resolve.undefined` and `coff.image.unreferenced` are removed. Compare `f.identity` with `?resolve.UNDEFINED` or `?coff_image.UNREFERENCED`. `fail.Fail` has a new last field `identity`.
+- `mink.link.plan` and `plan.Plan` are now `mink.link.placement` and `placement.LayoutFile`.
+- `mink.format.spirv.rules.FACTS` is now `mink.link.spirv.FACTS`.
+- `base.store.Bytes` is `std.types.view.View`. `store.same_bytes` and `store.compare_text` are removed. Use `view_eq` and `view_compare(str_view(s), b)`.
+- `reloc.row.Vendor` and the `vendors` and `vendor_count` fields of `row.Set` are removed. Delete any mention of them.
+- `reloc.row.check`, `writes_kind` and `places` are removed. Only the registry generator used them.
+- The GNU thin archive writer is removed: `ar.write.GNU_THIN` and `Variant.thin`. Drop `thin:` from a `Variant` literal. Thin archives are still read.
+- `synthesize.run` takes `(in, stage)`, and `synthesize.Synthesized`, `State.synthesized`, `Dynamic.hidden`, `synthesizer.position`, `STAGES` and `STAGE_COUNT` are removed.
+- The PE image tables each have their own module under `mink.link.coff`. `coff_image.CALLBACK_BOUNDS` is `coff.tls.CALLBACK_BOUNDS` and `coff_image.asked` is `coff.load_config.asked`.
+- Functions nothing called are removed: `format.ar.write.lay_out` (`build` and `write` place members themselves), `model.bridge.role_count` and `role_at`, and `model.space.count` and `at`.
+- `mink.lib.mink` no longer lists `wasm_model`, `wasm_tables` or `wasm_write`.
+- `link.boundary.find` takes the system and kind, `elf.dynamic.interp_of` and `dynamic_of` take the image and return the reservation, and several records of the link phases, relocation rows and archive writer have new fields.
+
+### Added
+
+- Debug information describes a function as its source declares it (`debug.Function`: name, visibility, position and result type), through `Subprogram.source` and the inlined call's `source`, and nests lexical blocks and inlined subroutines.
+- ARM64EC archives: the `/<ECSYMBOLS>/` symbol map is read and written, an ARM64EC link uses it, and import libraries name the definitions where other linkers look.
+- ELF indirect functions (`symbol.INDIRECT`) and `SHT_GNU_SFRAME` sections (`section.STACK_TRACE`) are read and written. A link whose own code reaches an indirect function is refused.
+- ELF images define `edata`, `end`, `__bss_start`, `__executable_start`, `_etext`, `_DYNAMIC`, `__ehdr_start`, `__dso_handle`, the bounds of the preinit, init and fini arrays and, on RISC-V, `__global_pointer$`.
+- Mach-O images define `___dso_handle`, so C++ images with static or thread-local destructors link.
+- Mach-O `$ld$` directive symbols in dylibs and text stubs are obeyed.
+- The `.drectve` options `NODEFAULTLIB` and `aligncomm` are applied, `FAILIFMISMATCH` and `DISALLOWLIB` are checked, and `MERGE`, `MANIFESTDEPENDENCY`, `GUARDSYM`, `THROWINGNEW` and `EDITANDCONTINUE` are ignored with a warning. The `EXPORTAS` export directive is read.
+- An ELF or flat image that no loader maps accepts `--stack-reserve` and holds the stack as a zero-fill `.stack` section.
+- `coff_neutral.disposition_named` and `stands_alone`, `macho_naming.segment_of` and `object.parts`.
+
+### Changed
+
+- A link refuses, where it used to succeed or drop something silently: an include directive that names something nothing defines, an ELF version that no library defines, a passive wasm element segment whose index the image would change, a section or common alignment above 1 GiB, and an unknown `.drectve` option, which is named.
+- Writing a neutral object to a format that cannot carry one of its parts is refused. Notes, library dependencies, frames, directives and debug records were silently lost in some wasm and SPIR-V outputs.
+- A hidden, internal or protected reference in an ELF output no longer binds to a shared library.
+- A wasm export keeps the name its object gives it, not the symbol's name.
+- An executable exports what its shared libraries bind to, so callbacks and weak hooks resolve.
+- References to an exported weak definition in Mach-O bind to the one the loader takes, so an inline variable or a replaced `operator new` is one object in a process.
+- `mink formats` says whether a format is read or written.
+- PE import tables, address tables and ARM64EC auxiliary tables, including those from long import libraries, are laid in read-only data. Mach-O `__DATA_CONST` is marked read-only after loading.
+- Darwin archive members are 8 byte aligned.
+- Links are faster and take less memory, most visibly with many atoms or relocations, ELF dynamic images, inlined debug information and large zero-filled sections. ELF images leave alignment padding as holes in the file.
+- Errors that are mink's own fault are reported as internal errors.
+
+### Fixed
+
+COFF and PE
+
+- Objects from `cl.exe` are accepted, and objects with 32768 to 65279 sections are read and written.
+- A section no symbol names is written as a plain section, and a `.CRT` table is no longer a COMDAT a linker drops.
+- Forwarders are read and written in the `/EXPORT:name=dll.func` form.
+- Windows archive long names are NUL terminated.
+- An x64 reference to an ARM64EC name reports the referring file instead of an internal error.
+
+ELF
+
+- Groups signed by a section symbol no longer all share one signature.
+- Version requirement and definition sections are read in any record order.
+- Exported symbols state their name and version apart, so a default version can be bound to.
+- A name left to the loader keeps its binding and kind, so a missing function is refused at load instead of being called at zero.
+- `--gc-sections` and identical code folding leave `.init`, `.fini` and sections bounded by `__start_` and `__stop_` whole.
+- AArch64 TLS descriptor calls and x86 local dynamic sequences are rewritten all together or not at all.
+- A data word can hold a thread-local offset, and debug information names a thread-local variable by its offset in the block.
+- AArch64 references to an undefined weak name no longer fail a link for being out of range.
+- A dynamic executable at a fixed address links a direct reference to an undefined weak name, which is zero where the loader cannot write it.
+- An image the loader relocates nothing of names no empty relocation table.
+- `.srodata.*` sections are joined into one.
+
+RISC-V
+
+- Code joined by a relocatable link keeps its alignment when a later link relaxes it, and a link of many such objects no longer exceeds the pass limit.
+
+Folding and collection
+
+- Identical code folding keeps functions apart when their unwind records or exception tables differ, or when the loader may replace one they call.
+- Folding keeps the definition the image holds.
+- Mach-O `-dead_strip` keeps what a compact unwind entry names.
+- SPIR-V section collection keeps forward pointers and continued instructions.
+
+Mach-O
+
+- Zero fill stays in its segment when debug information is present.
+- Exception handling frames are reachable across alignment padding.
+- Exported thread-local variables get their descriptors, and debug information names them.
+- A relocatable output keeps unsplit sections whole, writes differences against a section, aligns its tables and no longer flags aligned commons as alternate entries.
+- Constants in `__TEXT` are no longer marked as code.
+- Shrink-wrapped functions and code with no unwind record unwind correctly.
+- A universal static library is dumped as archives.
+- Reading a note's relocations no longer writes into the caller's input.
+- Valid DWARF line table headers and name indexes without a hash table are no longer refused or misread.
+- Objects carrying a mink note and DWARF offset relocations convert.
+
+wasm and SPIR-V
+
+- A program's init functions run when nothing in it calls `__wasm_call_ctors`.
+- Relocation sections are written in offset order, recursion groups of 128 or more types are written, and dead function offsets in debug information no longer overlap live code.
+- The `wasm-features` trait can be queried.
+
+Other
+
+- A declared global is named with its own source file in debug information.
+- AArch64 frames that sign the return address convert to COFF and Mach-O.
+- `--interface` is refused before the image is written.
+- Archive member names and result lines are cut at Windows path separators.
+- `mink dump` labels universal file counts and external relocations correctly, shows the PE32 load configuration in order and closes every COFF record after an out of range reference.
+- `mink dump` reads a PE export table only at the length its directory states.
+- DWARF line table reading is bounded by the table's header.
+- A compressed section's stated size is checked before memory is taken for it.
+- Memory used while reading PE data directories is bounded.
+- Oversized section alignments and alignment paddings are refused.
+- A relocated field in a merged section is bounded by its entry.
+
 ## [0.10.11] - 2026-12-22
 
 ### Fixed

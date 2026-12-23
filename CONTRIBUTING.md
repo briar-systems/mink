@@ -28,8 +28,9 @@ program artifact is `mink`, whose entry is `src/bin/mink.mach`. A default Linux
 x86_64 build writes `out/linux-x86_64/debug/bin/mink`.
 
 Dependencies are `[dep.<name>]` tables in `mach.toml`, and the exact commit of
-each is the committed gitlink under `dep/`. There is no lock file.
-`mach dep pull .` realizes the committed pins and `mach dep update` moves them.
+each is its table's `pin` key. There is no lock file, and `dep/` is ignored.
+`mach dep pull .` realizes the pins under `dep/` and `mach dep update` moves
+them.
 
 
 ## Checking and formatting

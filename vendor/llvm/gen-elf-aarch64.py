@@ -98,6 +98,16 @@ MINK = [("MINK_ADD32", 0x4d00), ("MINK_ADD64", 0x4d01), ("MINK_SUB32", 0x4d02), 
 # the differences the halves write: (neutral kind, adding suffix, subtracting suffix)
 DIFFERENCES = [("DIFF32", "MINK_ADD32", "MINK_SUB32"), ("DIFF64", "MINK_ADD64", "MINK_SUB64")]
 
+# how far past its place a code finds a weak name nothing defines (ELF for the
+# Arm 64-bit Architecture, Weak References): at the place for a PC-relative
+# one, and at the next instruction for a call, which does nothing. the ABI
+# leaves a jump open, which takes the call's rule. a page delta is left out: the
+# ABI lets a linker give zero there, the value its absolute low half has
+UNMET = {"CALL26": 4, "JUMP26": 4, "PLT32": 0, "PREL64": 0, "PREL32": 0, "PREL16": 0,
+         "LD_PREL_LO19": 0, "ADR_PREL_LO21": 0, "TSTBR14": 0, "CONDBR19": 0,
+         "MOVW_PREL_G0": 0, "MOVW_PREL_G0_NC": 0, "MOVW_PREL_G1": 0, "MOVW_PREL_G1_NC": 0,
+         "MOVW_PREL_G2": 0, "MOVW_PREL_G2_NC": 0, "MOVW_PREL_G3": 0}
+
 # a field: container bytes, pieces (at, width), shift, insn, sign
 MOVW_SIGN = (29, 2, 0, 2)
 def lo12(scale):
@@ -217,26 +227,27 @@ row("TLSIE_ADR_GOTTPREL_PAGE21", "PC|PAGE|GOT|TLS", "ADRP", "GOT_PAGE", ADRP_RAN
 row("TLSIE_LD64_GOTTPREL_LO12_NC", "ABS|GOT|TLS", "LO12_8", "GOT", wrp(12, 8), forms="TLSIE_LO12")
 row("TLSIE_LD_GOTTPREL_PREL19", "PC|GOT|TLS", "LD19", "GOT_PC", sgn(21, 4))
 tls_off("TLSLE", "TPREL", "TPOFF")
-row("TLSDESC_LD_PREL19", "PC|GOT|TLS", "LD19", "GOT_PC", sgn(21, 4))
-row("TLSDESC_ADR_PREL21", "PC|GOT|TLS", "ADR21", "GOT_PC", sgn(21))
+row("TLSDESC_LD_PREL19", "PC|GOT|TLS", "LD19", "GOT_PC", sgn(21, 4), forms="TLSDESC_KEPT")
+row("TLSDESC_ADR_PREL21", "PC|GOT|TLS", "ADR21", "GOT_PC", sgn(21), forms="TLSDESC_KEPT")
 row("TLSDESC_ADR_PAGE21", "PC|PAGE|GOT|TLS", "ADRP", "GOT_PAGE", ADRP_RANGE, forms="TLSDESC_PAGE")
 row("TLSDESC_LD64_LO12", "ABS|GOT|TLS", "LO12_8", "GOT", wrp(12, 8), forms="TLSDESC_LD")
 row("TLSDESC_ADD_LO12", "ABS|GOT|TLS", "LO12_1", "GOT", wrp(12), forms="TLSDESC_ADD")
-row("TLSDESC_OFF_G1", "ABS|GOT|TLS", "MOVN1", "GOT_SLOT", sgn(33))
-row("TLSDESC_OFF_G0_NC", "ABS|GOT|TLS", "MOVK0", "GOT_SLOT", wrp(16))
-row("TLSDESC_LDR", "MARKER", "NONE", "NONE", wrp(1))
-row("TLSDESC_ADD", "MARKER", "NONE", "NONE", wrp(1))
+row("TLSDESC_OFF_G1", "ABS|GOT|TLS", "MOVN1", "GOT_SLOT", sgn(33), forms="TLSDESC_KEPT")
+row("TLSDESC_OFF_G0_NC", "ABS|GOT|TLS", "MOVK0", "GOT_SLOT", wrp(16), forms="TLSDESC_KEPT")
+row("TLSDESC_LDR", "MARKER", "NONE", "NONE", wrp(1), forms="TLSDESC_KEPT")
+row("TLSDESC_ADD", "MARKER", "NONE", "NONE", wrp(1), forms="TLSDESC_KEPT")
 row("TLSDESC_CALL", "MARKER", "NONE", "NONE", wrp(1), forms="TLSDESC_CALL")
 
-# the dynamic loader applies these, so the linker writes no bytes for them
+# the dynamic loader applies these, so the linker writes no bytes for them,
+# except a thread-local offset the link knows, which it writes as data
 row("COPY", "MARKER|LOADER", "NONE", "NONE", wrp(1))
 row("GLOB_DAT", "ABS|LOADER", "NONE", "SYMBOL", wrp(1))
 row("JUMP_SLOT", "ABS|LOADER", "NONE", "SYMBOL", wrp(1))
 row("RELATIVE", "IMAGE|LOADER", "NONE", "BASE", wrp(1))
 row("TLSDESC", "ABS|TLS|LOADER", "NONE", "NONE", wrp(1))
 row("TLS_DTPMOD64", "ABS|TLS|LOADER", "NONE", "INDEX", wrp(1))
-row("TLS_DTPREL64", "ABS|TLS|LOADER", "NONE", "DTPOFF", wrp(1))
-row("TLS_TPREL64", "ABS|TLS|LOADER", "NONE", "TPOFF", wrp(1))
+row("TLS_DTPREL64", "ABS|TLS", "DATA64", "DTPOFF", wrp(64))
+row("TLS_TPREL64", "ABS|TLS", "DATA64", "TPOFF", wrp(64))
 
 # pointer authentication: the static forms follow the plain forms they sign
 row("AUTH_ABS64", "ABS", "NONE", "NONE", wrp(1))
@@ -253,9 +264,9 @@ row("AUTH_LD64_GOT_LO12_NC", "ABS|GOT", "LO12_8", "GOT", wrp(12, 8))
 row("AUTH_LD64_GOTPAGE_LO15", "ABS|GOT", "LO15", "GOT_PAGE_OFF", uns(15, 8))
 row("AUTH_GOT_ADD_LO12_NC", "ABS|GOT", "LO12_1", "GOT", wrp(12))
 row("AUTH_GOT_ADR_PREL_LO21", "PC|GOT", "ADR21", "GOT_PC", sgn(21))
-row("AUTH_TLSDESC_ADR_PAGE21", "PC|PAGE|GOT|TLS", "ADRP", "GOT_PAGE", ADRP_RANGE)
-row("AUTH_TLSDESC_LD64_LO12", "ABS|GOT|TLS", "LO12_8", "GOT", wrp(12, 8))
-row("AUTH_TLSDESC_ADD_LO12", "ABS|GOT|TLS", "LO12_1", "GOT", wrp(12))
+row("AUTH_TLSDESC_ADR_PAGE21", "PC|PAGE|GOT|TLS", "ADRP", "GOT_PAGE", ADRP_RANGE, forms="TLSDESC_KEPT")
+row("AUTH_TLSDESC_LD64_LO12", "ABS|GOT|TLS", "LO12_8", "GOT", wrp(12, 8), forms="TLSDESC_KEPT")
+row("AUTH_TLSDESC_ADD_LO12", "ABS|GOT|TLS", "LO12_1", "GOT", wrp(12), forms="TLSDESC_KEPT")
 row("AUTH_RELATIVE", "IMAGE|LOADER", "NONE", "BASE", wrp(1))
 row("AUTH_GLOB_DAT", "ABS|LOADER", "NONE", "SYMBOL", wrp(1))
 row("AUTH_TLSDESC", "ABS|TLS|LOADER", "NONE", "NONE", wrp(1))
@@ -342,6 +353,9 @@ def main():
     for n in names:
         if n not in by:
             sys.exit("unclassified: " + n)
+    for n in UNMET:
+        if n not in by:
+            sys.exit("no such code to state an undefined weak name of: " + n)
     for n in by:
         if n not in names:
             sys.exit("not in the definition file: " + n)
@@ -459,6 +473,8 @@ def main():
         if forms:
             parts.append("rewrites: ?forms.%s_FORMS[0]" % forms)
             parts.append("rewrite_count: forms.%s_COUNT" % forms)
+        if n in UNMET:
+            parts.append("unmet: opt[i64].some{%d}" % UNMET[n])
         w("    Row{")
         for x in parts:
             w("        %s," % x)

@@ -16,7 +16,7 @@ Nothing in mink assumes its input came from mach.
 mink is a library first. A compiler links through its API in process, and the
 `mink` program is a thin command line over the same API. It reads no
 configuration file: everything a link needs comes from the command line, a
-link plan or the API.
+layout file or the API.
 
 mink is pre-release. The [changelog](CHANGELOG.md) lists what each version
 adds, changes and removes.
@@ -157,12 +157,26 @@ definition. Each format lowers the intent its own way:
   forwarder forms the neutral directive can state. It exports nothing on its
   own, so a MinGW object's `-exclude-symbols:` list, which leaves symbols out
   of a DLL that exports every definition, is read and holds with nothing to
-  do.
+  do. The other linker options of a `.drectve` section are applied
+  (`/NODEFAULTLIB`, `-aligncomm`), checked (`/FAILIFMISMATCH`,
+  `/DISALLOWLIB`) or ignored with a warning (`/MERGE`, `/MANIFESTDEPENDENCY`,
+  `/GUARDSYM`, `/THROWINGNEW`, `/EDITANDCONTINUE`), and any other is refused
+  by name.
 - **wasm** exports the symbols the directives name by the names they state. A
-  data symbol is exported as an immutable global holding its address.
+  data symbol is exported as an immutable global holding its address. An
+  object's init functions (C constructors) run where the object that starts the
+  program calls `__wasm_call_ctors`, as a C library's start file does. Where
+  nothing in the module calls it, they run at the start of the entry, or in a
+  module with no entry in an exported `_initialize`, which the host calls once
+  before any other export, as WASI's application ABI has it.
 
 A PE DLL also gets its import library. `--interface path` writes it, and a
 later link binds an executable against the DLL through it.
+
+A Mach-O dylib or text stub a link takes is read for the link's platform and
+`--sys-version`: its `$ld$` names move a symbol or the whole library to another
+install name, restate its compatibility version, and hide, add or weaken an
+export. None of those names is a symbol of the library.
 
 A shared library uses initial-exec thread-locals only. A general-dynamic,
 local-dynamic or descriptor reference is refused naming the site. A library
@@ -191,9 +205,11 @@ wasm object carries one line table and no other debug information.
 
 An image carries every DWARF section of its inputs that the link keeps,
 like-named sections concatenated in input order with every relocation applied.
-A relocation into code the link dropped is left as it was, or given the
-tombstone, every bit set, where it writes an absolute address alone, so a
-debugger skips the unit of a dropped item. ELF places them as non-alloc
+A relocation into code the link dropped is left as it was, or given a
+tombstone where it writes an absolute address alone, so a debugger skips what
+describes a dropped item: 1 in the range and location lists of DWARF 4 and
+earlier, every bit set in a wasm function offset, and otherwise 0, or every bit
+set in an image that loads address 0. ELF places them as non-alloc
 sections, wasm as custom sections, Mach-O in a `__DWARF` segment mapped with
 no access, and PE/COFF as discardable sections after the image's data, a name
 longer than eight bytes held in the string table. A PE image leaves CodeView
@@ -333,7 +349,7 @@ The startup code copies `__run_stop_.data - __run_start_.data` bytes from
 
 ## Building
 
-mink is built with the [Mach compiler](https://github.com/briar-systems/mach) built from the commit `MACH_REF` names in `.github/workflows/ci.yml`, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
+mink is built with the newest released [Mach compiler](https://github.com/briar-systems/mach) that the `mach` range in `mach.toml` allows, as [CONTRIBUTING.md](CONTRIBUTING.md) describes.
 
 ```bash
 git clone https://github.com/briar-systems/mink.git

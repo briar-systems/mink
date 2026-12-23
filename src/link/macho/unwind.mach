@@ -17,7 +17,15 @@
 # kept and no compact entry takes an entry of that mode. the link keeps only
 # the FDEs such entries need: every function whose compact entry does not
 # defer to DWARF has its FDE superseded, which this table states for the
-# collection. an entry's personality routine is reached through the GOT
+# collection.
+#
+# an entry runs to the next one's function, so code no record describes, such
+# as a leaf function written in assembly, a stub or a veneer, would unwind as
+# the function before it does. each such start takes an entry of encoding zero,
+# which mach-o/compact_unwind_encoding.h gives a function of no unwind
+# information.
+#
+# an entry's personality routine is reached through the GOT
 # slot the dynamic phase gave the relocation naming it, the table's
 # personalities holding each slot's offset from the mach header and the
 # entry's encoding its index among them, at most three.
@@ -58,6 +66,7 @@ use mink.format.macho.model.model.UnwindPage;
 use mink.format.macho.model.model.UnwindRegular;
 use mink.format.macho.model.model.UnwindShape;
 use mink.format.macho.neutral.neutral;
+use mink.link.collect.Range;
 use mink.link.collect.Ref;
 use mink.link.collect.Superseding;
 use mink.link.dynamic;
@@ -67,6 +76,7 @@ use mink.link.input.Input;
 use mink.link.layout;
 use mink.link.reserve;
 use mink.link.reserve.Declarer;
+use mink.link.reserve.Reservation;
 use mink.link.resolve;
 use mink.lower.unwind.compact;
 use mink.lower.unwind.compact.Encodings;
@@ -126,9 +136,24 @@ pub val SUPERSEDING: Superseding = Superseding{superseded: superseded};
 # lsda:     the address of its language specific data, none for none
 rec Entry {
     address:  u64;
-    length:   u32;
+    length:   u64;
     encoding: u32;
     lsda:     opt[u64];
+}
+
+# where code starts
+# ---
+# address: its address
+# length:  the bytes from it to the end of what holds it
+rec Start {
+    address: u64;
+    length:  u64;
+}
+
+fun by_start(a: *Start, b: *Start) i64 {
+    if (a.address < b.address) { ret -1; }
+    if (a.address > b.address) { ret 1; }
+    ret 0;
 }
 
 # an FDE the link kept
@@ -295,8 +320,9 @@ pub fun build(a: *A.Allocator, img: *Image, base: u64) res[UnwindInfo, Fail] {
     ret res_out;
 }
 
-# every entry of every object input whose function survived the link, and
-# one deferring to DWARF for each kept FDE no entry points at
+# every entry of every object input whose function survived the link, one
+# deferring to DWARF for each kept FDE no entry points at, and one of encoding
+# zero for each start of code none of those describes
 fun gather(a: *A.Allocator, img: *Image, u: *UnwindShape, shape: model.Shape, rules: *Encodings, base: u64, pers: *Vector[u32], fdes: *Vector[Fde], out: *Vector[Entry]) err[Fail] {
     val err_frames: err[Fail] = frames(a, img, shape, fdes);
     if (sel err_frames.err) { ret err_frames; }
@@ -317,7 +343,9 @@ fun gather(a: *A.Allocator, img: *Image, u: *UnwindShape, shape: model.Shape, ru
     err_kept = fail.kept(err_kept, vectors.dnit[usize](?bases));
     err_kept = fail.kept(err_kept, vectors.dnit[u32](?fields));
     if (sel err_kept.err) { ret err_kept; }
-    ret unclaimed(rules, fdes, out);
+    val err_unclaimed: err[Fail] = unclaimed(rules, fdes, out);
+    if (sel err_unclaimed.err) { ret err_unclaimed; }
+    ret undescribed(a, img, out);
 }
 
 # an entry deferring to DWARF for each kept FDE no entry points at, as a
@@ -331,10 +359,108 @@ fun unclaimed(rules: *Encodings, fdes: *Vector[Fde], out: *Vector[Entry]) err[Fa
         if (f.range > 0xffff_ffff) { ret err[Fail].err{fail.valued(fail.overflow("a function an FDE describes runs past what a compact unwind entry's length holds"), f.range::i128)}; }
         val res_enc: res[u32, Fail] = dwarf_encoding(rules.dwarf, f.offset);
         if (sel res_enc.err) { ret err[Fail].err{res_enc.err}; }
-        val err_out_pushed: err[Fail] = vectors.push[Entry](out, Entry{address: f.function, length: f.range::u32, encoding: res_enc.ok, lsda: opt[u64].none{}});
+        val err_out_pushed: err[Fail] = vectors.push[Entry](out, Entry{address: f.function, length: f.range, encoding: res_enc.ok, lsda: opt[u64].none{}});
         if (sel err_out_pushed.err) { ret err[Fail].err{err_out_pushed.err}; }
     }
     ret err[Fail].ok{};
+}
+
+# an entry of encoding zero for each start of code no entry of `out` covers,
+# none for an image of no entries, whose code inherits nothing
+fun undescribed(a: *A.Allocator, img: *Image, out: *Vector[Entry]) err[Fail] {
+    if (vector.length[Entry](out) == 0) { ret err[Fail].ok{}; }
+    var starts:   Vector[Start] = vector.init[Start](a);
+    var err_kept: err[Fail]     = code_starts(img, ?starts);
+    if (!sel err_kept.err) { err_kept = uncovered(?starts, out); }
+    ret fail.kept(err_kept, vectors.dnit[Start](?starts));
+}
+
+# add an entry of encoding zero to `out` for each address among `starts` that
+# lies in no function an entry of `out` describes
+fun uncovered(starts: *Vector[Start], out: *Vector[Entry]) err[Fail] {
+    val described: usize = vector.length[Entry](out);
+    sort.sort_by[Entry](out.data, described, by_address);
+    sort.sort_by[Start](starts.data, vector.length[Start](starts), by_start);
+
+    # both run by address, so the entries at or before a start only grow
+    var before: usize = 0;
+    var i:      usize = 0;
+    for (i < vector.length[Start](starts)) {
+        val s: Start = starts.data[i];
+        i = i + 1;
+        if (i > 1 && starts.data[i - 2].address == s.address) { cnt; }
+        for (before < described && out.data[before].address <= s.address) { before = before + 1; }
+        if (before != 0) {
+            val e: Entry = out.data[before - 1];
+            if (e.address == s.address || s.address - e.address < e.length) { cnt; }
+        }
+        val err_pushed: err[Fail] = vectors.push[Entry](out, Entry{address: s.address, length: s.length, encoding: 0, lsda: opt[u64].none{}});
+        if (sel err_pushed.err) { ret err_pushed; }
+    }
+    ret err[Fail].ok{};
+}
+
+# where the image's code starts: each atom and each symbol of an object's code,
+# each table of code the link made, and each veneer
+fun code_starts(img: *Image, out: *Vector[Start]) err[Fail] {
+    var i: usize = 0;
+    for (i < vector.length[Range](?img.live.atoms)) {
+        val r: *Range  = ?img.live.atoms.data[i];
+        val o: *Object = input.object_of(img.inputs, r.at.input);
+        i = i + 1;
+        if (o == nil || resolve.library(img.resolved, r.at.input)) { cnt; }
+        val err_atom: err[Fail] = code_start(img, o, r.at, r.start, out);
+        if (sel err_atom.err) { ret err[Fail].err{fail.in_file(err_atom.err, input.at(img.inputs, r.at.input).name)}; }
+    }
+
+    i = 0;
+    for (i < input.count(img.inputs)) {
+        val id: Id[Input] = table.nth[Input](i);
+        val o:  *Object   = input.object_of(img.inputs, id);
+        i = i + 1;
+        if (o == nil || resolve.library(img.resolved, id)) { cnt; }
+        var k: usize = 0;
+        for (k < table.count[Symbol](?o.symbols)) {
+            val def: *Definition = ?object.symbol_at(o, table.nth[Symbol](k)).def;
+            k = k + 1;
+            if (!sel def.placed) { cnt; }
+            val err_symbol: err[Fail] = code_start(img, o, Ref{input: id, section: def.placed.section}, def.placed.offset, out);
+            if (sel err_symbol.err) { ret err[Fail].err{fail.in_file(fail.in_indexed(err_symbol.err, "symbol", (k - 1)::u64), input.at(img.inputs, id).name)}; }
+        }
+    }
+
+    i = 0;
+    for (i < table.count[Reservation](?img.reserved.tables)) {
+        val t: Id[Reservation] = table.nth[Reservation](i);
+        val v: *Reservation    = table.at[Reservation](?img.reserved.tables, t);
+        i = i + 1;
+        if ((v.flags & section.EXEC) == 0 || v.size == 0 || sel v.placement.islands) { cnt; }
+        val res_span: res[layout.Span, Fail] = layout.span_of(img.layout, img.reserved, t);
+        if (sel res_span.err) { ret err[Fail].err{res_span.err}; }
+        val err_pushed: err[Fail] = vectors.push[Start](out, Start{address: res_span.ok.address, length: res_span.ok.size});
+        if (sel err_pushed.err) { ret err_pushed; }
+    }
+
+    i = 0;
+    for (i < table.count[reserve.Veneer](?img.reserved.veneers)) {
+        val res_veneer: res[layout.Position, Fail] = layout.veneer_position(img.layout, img.reserved, i::u32);
+        if (sel res_veneer.err) { ret err[Fail].err{res_veneer.err}; }
+        val err_pushed: err[Fail] = vectors.push[Start](out, Start{address: res_veneer.ok.address, length: res_veneer.ok.room});
+        if (sel err_pushed.err) { ret err_pushed; }
+        i = i + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+# add where the byte `offset` of the section `at` of `o` lands to `out` when it
+# is code: none for a byte the link dropped or folded away, or past the last
+fun code_start(img: *Image, o: *Object, at: Ref, offset: u64, out: *Vector[Start]) err[Fail] {
+    if ((object.section_at(o, at.section).flags & section.EXEC) == 0) { ret err[Fail].ok{}; }
+    val res_pos: res[opt[layout.Position], Fail] = layout.locate_own(img.layout, img.pieces, at, offset);
+    if (sel res_pos.err)           { ret err[Fail].err{res_pos.err}; }
+    if (sel res_pos.ok.none)       { ret err[Fail].ok{}; }
+    if (res_pos.ok.some.room == 0) { ret err[Fail].ok{}; }
+    ret vectors.push[Start](out, Start{address: res_pos.ok.some.address, length: res_pos.ok.some.room});
 }
 
 # an encoding of mode `mode` deferring to the FDE at `offset` of the image's
@@ -557,6 +683,9 @@ fun superseded(o: *Object, out: *Table[Place]) err[Fail] {
     ret fail.kept(err_supersede, vectors.dnit[u32](?fields));
 }
 
+# list in `out` the function of every compact unwind entry of `o` that does not
+# defer to DWARF, as its FDE is superseded. `bases` and `fields` hold the
+# relocation of each entry's fields meanwhile
 fun supersede(o: *Object, u: *UnwindShape, shape: model.Shape, rules: *Encodings, bases: *Vector[usize], fields: *Vector[u32], out: *Table[Place]) err[Fail] {
     val res_total: res[usize, Fail] = index_cells(u, o, bases, fields);
     if (sel res_total.err) { ret err[Fail].err{res_total.err}; }
@@ -619,7 +748,7 @@ fun entry_of(img: *Image, u: *UnwindShape, shape: model.Shape, rules: *Encodings
         opt_lsda = opt[u64].some{res_address_of.ok.some};
     }
     or (slot.field(p, u.lsda, shape.order) != 0) { ret err[Fail].err{fail.malformed("a compact unwind entry holds a language specific data address no relocation names")}; }
-    val err_pushed: err[Fail] = vectors.push[Entry](out, Entry{address: res_address_of.ok.some, length: slot.field(p, u.length, shape.order)::u32, encoding: encoding, lsda: opt_lsda});
+    val err_pushed: err[Fail] = vectors.push[Entry](out, Entry{address: res_address_of.ok.some, length: slot.field(p, u.length, shape.order), encoding: encoding, lsda: opt_lsda});
     if (sel err_pushed.err) { ret err[Fail].err{err_pushed.err}; }
     ret err[Fail].ok{};
 }
@@ -929,7 +1058,7 @@ fun emit(w: *Work, entries: *Vector[Entry], base: u64, info: *UnwindInfo) err[Fa
     val all: usize = vector.length[Entry](entries);
     if (all != 0) {
         val last:     Entry          = entries.data[all - 1];
-        val res_stop: res[u64, Fail] = checked.add(at, last.address, last.length::u64);
+        val res_stop: res[u64, Fail] = checked.add(at, last.address, last.length);
         if (sel res_stop.err) { ret err[Fail].err{res_stop.err}; }
         end = res_stop.ok;
     }

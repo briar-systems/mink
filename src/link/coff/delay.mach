@@ -1,0 +1,653 @@
+# the delay import tables of a PE image
+#
+# an image that delay loads a DLL holds the delay import descriptors, the
+# name tables, the hint/name entries and the DLL names in its read-only data,
+# the delay import address table and a module handle cell per DLL in .data,
+# each address slot holding its delay load thunk's address, a base
+# relocation site, until the binder writes over it, and the thunks and a
+# tail merge per DLL at the end of the code, which the delay import
+# directory names. each tail merge ends the function table with an entry of
+# its own, so an exception the binder raises unwinds through it: on x64 the
+# entries share one unwind record in the read-only data, and on ARM64 each
+# holds a packed unwind word. the binder is the definition an object input
+# holds, and an import of data, which no call binds, is refused.
+
+use std.types.bool.bool;
+use std.types.bool.false;
+use std.types.bool.true;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+use std.types.string.str_len;
+use std.types.view.View;
+
+use std.collections.vector;
+use std.collections.vector.Vector;
+
+use mink.base.checked;
+use mink.base.fail;
+use mink.base.fail.Fail;
+use mink.base.fail.Location;
+use mink.base.intern;
+use mink.base.intern.Name;
+use mink.base.store.Held;
+use mink.base.store.Raw;
+use mink.base.store.Why;
+use mink.base.table;
+use mink.base.table.Id;
+use mink.base.table.Table;
+use mink.base.vectors;
+use mink.bytes.reader.LITTLE;
+use mink.bytes.sink;
+use mink.bytes.sink.Sink;
+use mink.catalog.arch;
+use mink.catalog.slot;
+use mink.format.coff.model.model;
+use mink.format.coff.model.model.DataDirectory;
+use mink.format.coff.model.model.DelayImport;
+use mink.format.coff.model.model.FunctionTable;
+use mink.format.coff.model.model.Piece;
+use mink.format.coff.model.tables;
+use mink.link.coff.build.Build;
+use mink.link.coff.build.Width;
+use mink.link.coff.build.address_of;
+use mink.link.coff.build.header_machine;
+use mink.link.coff.build.measured_of;
+use mink.link.coff.build.placed_of;
+use mink.link.coff.build.raw_tile;
+use mink.link.coff.build.spanned;
+use mink.link.coff.build.table_address;
+use mink.link.coff.build.tile;
+use mink.link.coff.build.width_of;
+use mink.link.coff.build.zeros;
+use coff_convention: mink.link.coff.convention;
+use mink.link.coff.imports.ImportKind;
+use mink.link.coff.imports.Imports;
+use mink.link.coff.imports.Lookup;
+use mink.link.coff.imports.Run;
+use mink.link.coff.imports.dlls_tile;
+use mink.link.coff.imports.imports_dnit;
+use mink.link.coff.imports.imports_of;
+use mink.link.coff.imports.names_tile;
+use mink.link.coff.imports.run_index;
+use mink.link.coff.imports.runs_of;
+use mink.link.coff.imports.slot_values;
+use mink.link.coff.imports.tables_size;
+use coff_supplied: mink.link.coff.supplied;
+use mink.link.dynamic;
+use mink.link.dynamic.Dynamic;
+use mink.link.dynamic.Entry;
+use mink.link.image.Image;
+use mink.link.input;
+use mink.link.layout;
+use mink.link.layout.Merged;
+use mink.link.layout.Placed;
+use mink.link.reserve;
+use mink.link.reserve.Reservation;
+use mink.link.reserve.Reserved;
+use mink.link.resolve;
+use link_template: mink.link.template;
+use mink.model.object;
+use mink.model.object.Object;
+use mink.model.object.Symbol;
+use mink.model.section;
+use mink.model.symbol;
+
+# the delay import tables an image lays in its read-only data: the delay
+# import descriptors, the name table, the hint/name table and the DLL names,
+# measured from the imports of its delayed DLLs
+pub val DELAY_TABLES: reserve.Measure = reserve.Measure{name: "delay import tables"};
+
+# the module handle cell of each delayed DLL, where the binder keeps the
+# handle of the DLL once it loads it, in written data
+pub val DELAY_HANDLES: reserve.Measure = reserve.Measure{name: "delay module handles"};
+
+# the tail merge of each delayed DLL, at the end of the code
+pub val DELAY_TAILS: reserve.Measure = reserve.Measure{name: "delay tail merges"};
+
+# the function table entry of each tail merge, at the end of the function
+# table, so an exception the binder raises unwinds through it
+pub val DELAY_FUNCTIONS: reserve.Measure = reserve.Measure{name: "delay tail merge functions"};
+
+# the unwind information the tail merges' function table entries name, in
+# read-only data, none where the entries hold packed unwind words
+pub val DELAY_UNWIND: reserve.Measure = reserve.Measure{name: "delay tail merge unwind"};
+
+val DELAYED: ImportKind = ImportKind{role: ?slot.DELAY_IAT, descriptor: model.DELAY_SIZE, delayed: true, record: "delay import tables"};
+
+# the bytes the delay import tables of the laid out image `img` take
+# ---
+# img: the laid out image
+# ret: the bytes its delay import tables take, or why the image was refused
+pub fun delay_tables(img: *Image) res[u64, Fail] {
+    ret tables_size(img, ?DELAYED);
+}
+
+# reserve the delay import tables of an image that delays loading a DLL: the
+# descriptors and the tables they name in read-only data, a module handle
+# cell per DLL in written data and a tail merge per DLL in the code
+# ---
+# in:  what a declarer reads of the link
+# out: the reservations to add to
+# ret: nothing, or why the reservation was refused
+pub fun declare_delays(in: *reserve.In, out: *Reserved) err[Fail] {
+    if (table.count[Entry](dynamic.entries_of(in.dynamic, ?slot.DELAY_IAT)) == 0) { ret err[Fail].ok{}; }
+
+    # the descriptors and names in read-only data, the handles in written data and the tail merges among the code
+    val opt_pointer_bytes: opt[u8] = arch.pointer_bytes(in.arch);
+    if (sel opt_pointer_bytes.none) { ret err[Fail].err{fail.about(fail.unsupported("the architecture states no address width"), in.arch.name)}; }
+    val width:      u64                        = opt_pointer_bytes.some::u64;
+    val res_tables: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      ".rdata",
+        kind:      ?section.RODATA,
+        flags:     section.ALLOC,
+        align:     width,
+        sizing:    reserve.Sizing.measured{?DELAY_TABLES},
+        placement: reserve.Placement.region_end{?reserve.CONST_END},
+        limit:     0xffff_ffff,
+        reason:    "the delay import tables pass 4 GiB",
+    });
+    if (sel res_tables.err) { ret err[Fail].err{res_tables.err}; }
+    val res_handles: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      ".data",
+        kind:      ?section.DATA,
+        flags:     section.ALLOC | section.WRITE,
+        align:     width,
+        sizing:    reserve.Sizing.measured{?DELAY_HANDLES},
+        placement: reserve.Placement.region_end{?reserve.DATA_END},
+        limit:     0xffff_ffff,
+        reason:    "the delay module handles pass 4 GiB",
+    });
+    if (sel res_handles.err) { ret err[Fail].err{res_handles.err}; }
+    val res_tails: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      ".text",
+        kind:      ?section.TEXT,
+        flags:     section.ALLOC | section.EXEC,
+        align:     TAIL_ALIGN,
+        sizing:    reserve.Sizing.measured{?DELAY_TAILS},
+        placement: reserve.Placement.region_end{?reserve.CODE_END},
+        limit:     0xffff_ffff,
+        reason:    "the delay tail merges pass 4 GiB",
+    });
+    if (sel res_tails.err) { ret err[Fail].err{res_tails.err}; }
+
+    # an entry per tail merge in the function table, and the unwind record they share where the machine takes one
+    val opt_unwind: opt[*coff_convention.TailUnwind] = coff_convention.tail_unwind(in.arch);
+    if (sel opt_unwind.none) { ret err[Fail].err{fail.about(fail.unsupported("the architecture has no delay tail merge unwinding"), in.arch.name)}; }
+    val res_functions: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      ".pdata",
+        kind:      ?section.FUNCTION_TABLE,
+        flags:     section.ALLOC,
+        align:     4,
+        sizing:    reserve.Sizing.measured{?DELAY_FUNCTIONS},
+        placement: reserve.Placement.region_end{?reserve.CONST_END},
+        limit:     0xffff_ffff,
+        reason:    "the delay tail merge functions pass 4 GiB",
+    });
+    if (sel res_functions.err)    { ret err[Fail].err{res_functions.err}; }
+    if (opt_unwind.some.len == 0) { ret err[Fail].ok{}; }
+    val res_unwind: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      ".rdata",
+        kind:      ?section.RODATA,
+        flags:     section.ALLOC,
+        align:     4,
+        sizing:    reserve.Sizing.measured{?DELAY_UNWIND},
+        placement: reserve.Placement.region_end{?reserve.CONST_END},
+        limit:     0xffff_ffff,
+        reason:    "the delay tail merge unwind information passes 4 GiB",
+    });
+    if (sel res_unwind.err) { ret err[Fail].err{res_unwind.err}; }
+    ret err[Fail].ok{};
+}
+
+# the alignment of the table of tail merges, which each tail merge's template
+# alignment divides
+val TAIL_ALIGN: u64 = 16;
+
+# how many delayed DLLs the image `img` imports from
+# ---
+# img: the image
+# ret: the count, or why it was not taken
+pub fun delayed_count(img: *Image) res[usize, Fail] {
+    var runs:        Vector[Run] = vector.init[Run](img.inputs.a);
+    val err_runs_of: err[Fail]   = runs_of(img.dynamic, true, ?runs);
+    val n:           usize       = vector.length[Run](?runs);
+    val err_rel:     err[Fail]   = vectors.dnit[Run](?runs);
+    if (sel err_runs_of.err) { ret res[usize, Fail].err{err_runs_of.err}; }
+    if (sel err_rel.err)     { ret res[usize, Fail].err{err_rel.err}; }
+    ret res[usize, Fail].ok{n};
+}
+
+# the bytes the module handle cells of the laid out image `img` take, a cell
+# as wide as an address per delayed DLL
+# ---
+# img: the laid out image
+# ret: the bytes its module handle cells take, or why the image was refused
+pub fun delay_handles(img: *Image) res[u64, Fail] {
+    val res_width_of: res[*Width, Fail] = width_of(img.target.arch);
+    if (sel res_width_of.err) { ret res[u64, Fail].err{res_width_of.err}; }
+    val res_count: res[usize, Fail] = delayed_count(img);
+    if (sel res_count.err) { ret res[u64, Fail].err{res_count.err}; }
+    ret res[u64, Fail].ok{res_count.ok::u64 * res_width_of.ok.shape.addr::u64};
+}
+
+# the tail merge template of the image `img` and the bytes one takes in the
+# table of them
+# ---
+# template: the template
+# stride:   the bytes from one tail merge to the next
+pub rec Tails {
+    template: *link_template.Template;
+    stride:   u64;
+}
+
+# the tail merge template the image `img` takes, and its stride in their table
+# ---
+# img: the image
+# ret: the template and stride, or why the image was refused
+pub fun tails_of(img: *Image) res[Tails, Fail] {
+    val res_chosen: res[*link_template.Template, Fail] = link_template.chosen(img.templates, ?slot.DELAY_TAIL, img.kind, ?img.settled.traits);
+    if (sel res_chosen.err) { ret res[Tails, Fail].err{res_chosen.err}; }
+    val t: *link_template.Template = res_chosen.ok;
+    if (t.align == 0 || TAIL_ALIGN % t.align::u64 != 0) { ret res[Tails, Fail].err{fail.about(fail.internal("a tail merge's alignment does not divide its table's"), t.name)}; }
+    val res_stride: res[u64, Fail] = checked.align_up(Location{record: "delay tail merges"}, t.len::u64, t.align::u64);
+    if (sel res_stride.err) { ret res[Tails, Fail].err{res_stride.err}; }
+    ret res[Tails, Fail].ok{Tails{template: t, stride: res_stride.ok}};
+}
+
+# the bytes the tail merges of the laid out image `img` take
+# ---
+# img: the laid out image
+# ret: the bytes its tail merges take, or why the image was refused
+pub fun delay_tails(img: *Image) res[u64, Fail] {
+    val res_count: res[usize, Fail] = delayed_count(img);
+    if (sel res_count.err) { ret res[u64, Fail].err{res_count.err}; }
+    if (res_count.ok == 0) { ret res[u64, Fail].ok{0}; }
+    val res_tails: res[Tails, Fail] = tails_of(img);
+    if (sel res_tails.err) { ret res[u64, Fail].err{res_tails.err}; }
+    ret res[u64, Fail].ok{res_count.ok::u64 * res_tails.ok.stride};
+}
+
+# the bytes the function table entries of the tail merges of the laid out
+# image `img` take, one per delayed DLL
+# ---
+# img: the laid out image
+# ret: the bytes its tail merges' function table entries take, or why the image was refused
+pub fun delay_functions(img: *Image) res[u64, Fail] {
+    val res_count: res[usize, Fail] = delayed_count(img);
+    if (sel res_count.err) { ret res[u64, Fail].err{res_count.err}; }
+    val res_size: res[u64, Fail] = function_entry_size(img);
+    if (sel res_size.err) { ret res[u64, Fail].err{res_size.err}; }
+    ret res[u64, Fail].ok{res_count.ok::u64 * res_size.ok};
+}
+
+# the bytes of one function table entry of the image `img`
+fun function_entry_size(img: *Image) res[u64, Fail] {
+    val res_machine: res[u16, Fail] = header_machine(img.target.arch);
+    if (sel res_machine.err) { ret res[u64, Fail].err{res_machine.err}; }
+    val opt_function_table: opt[*FunctionTable] = model.function_table(res_machine.ok::u64);
+    if (sel opt_function_table.none) { ret res[u64, Fail].err{fail.about(fail.unsupported("the machine has no function table layout"), img.target.arch.name)}; }
+    ret res[u64, Fail].ok{model.entry_size(opt_function_table.some)};
+}
+
+# the bytes the unwind information of the tail merges of the laid out image
+# `img` takes, none where there is no tail merge or its entries are packed
+# ---
+# img: the laid out image
+# ret: the bytes its tail merges' unwind information take, or why the image was refused
+pub fun delay_unwind(img: *Image) res[u64, Fail] {
+    val res_count: res[usize, Fail] = delayed_count(img);
+    if (sel res_count.err) { ret res[u64, Fail].err{res_count.err}; }
+    if (res_count.ok == 0) { ret res[u64, Fail].ok{0}; }
+    val opt_unwind: opt[*coff_convention.TailUnwind] = coff_convention.tail_unwind(img.target.arch);
+    if (sel opt_unwind.none) { ret res[u64, Fail].ok{0}; }
+    ret res[u64, Fail].ok{opt_unwind.some.len::u64};
+}
+
+# the address of each delay import address slot of `img` into `out`, each
+# holding the address of its delay load thunk, which moves with the image
+# ---
+# img: the laid out image
+# out: the addresses, added to
+# ret: nothing, or why they were not gathered
+pub fun delay_sites(img: *Image, out: *Vector[u64]) err[Fail] {
+    val n: usize = table.count[Entry](dynamic.entries_of(img.dynamic, ?slot.DELAY_IAT));
+    var i: usize = 0;
+    for (i < n) {
+        val res_slot: res[u64, Fail] = layout.slot_address(img.layout, img.reserved, ?slot.DELAY_IAT, i::u32);
+        if (sel res_slot.err) { ret err[Fail].err{fail.in_indexed(res_slot.err, "delay import address slot", i::u64)}; }
+        val err_pushed: err[Fail] = vectors.push[u64](out, res_slot.ok);
+        if (sel err_pushed.err) { ret err_pushed; }
+        i = i + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+# refuse delay loading the image `img` cannot do: an import of data, which
+# is read through its address slot and never called, so no first call binds
+# it, and delayed imports where no object input defines the binder
+# ---
+# img: the image
+# ret: nothing, or the refusal
+pub fun delays_needed(img: *Image) err[Fail] {
+    val d:       *Dynamic      = img.dynamic;
+    val entries: *Table[Entry] = dynamic.entries_of(d, ?slot.DELAY_IAT);
+    if (table.count[Entry](entries) == 0) { ret err[Fail].ok{}; }
+    var i: usize = 0;
+    for (i < table.count[Entry](entries)) {
+        val aim: dynamic.Aim = table.at[Entry](entries, table.nth[Entry](i)).aim;
+        i = i + 1;
+        if (!sel aim.imported) { ret err[Fail].err{fail.in_indexed(fail.internal("a delay import address slot aims at no import"), "slot", (i - 1)::u64)}; }
+        if (!code_import(img, table.at[dynamic.Import](?d.imports, aim.imported))) {
+            ret err[Fail].err{fail.in_indexed(fail.unsupported("an import of data cannot be delay loaded, as no call binds it"), "import", aim.imported.index::u64)};
+        }
+    }
+    val binder:      str              = coff_convention.DELAYING.binder;
+    val opt_defined: opt[resolve.Won] = coff_supplied.defined(img.names, img.resolved, binder);
+    if (sel opt_defined.none) {
+        ret err[Fail].err{fail.about(fail.malformed("the image delay loads a DLL, and no object input defines the binder its delay load thunks call"), binder)};
+    }
+    ret err[Fail].ok{};
+}
+
+# whether the import `imp` is of code: the library input's symbol it binds
+# names code, or the input names code by the export the symbol binds, as an
+# import library defines a function's name beside its address cell
+fun code_import(img: *Image, imp: *dynamic.Import) bool {
+    val off: *dynamic.Offer = table.at[dynamic.Offer](?img.dynamic.offers, imp.offer);
+    val o:   *Object        = input.object_of(img.inputs, off.input);
+    val sym: *Symbol        = object.symbol_at(o, off.symbol);
+    if (symbol.names(sym.kind, symbol.CODE)) { ret true; }
+    if (!sel sym.def.library)                { ret false; }
+    val e: object.Export = sym.def.library;
+    var k: usize         = 0;
+    for (k < table.count[Symbol](?o.symbols)) {
+        val other: *Symbol = object.symbol_at(o, table.nth[Symbol](k));
+        k = k + 1;
+        if (!symbol.names(other.kind, symbol.CODE))                        { cnt; }
+        if (sel other.def.library && same_export(o, other.def.library, e)) { ret true; }
+    }
+    ret false;
+}
+
+# whether `x` and `y` find one export of the library `o` describes
+fun same_export(o: *Object, x: object.Export, y: object.Export) bool {
+    if (sel x.ordinal) { ret sel y.ordinal && y.ordinal == x.ordinal; }
+    if (!sel y.named)  { ret false; }
+    val a: View = object.name_of(o, x.named.name);
+    val c: View = object.name_of(o, y.named.name);
+    if (a.len != c.len) { ret false; }
+    var i: usize = 0;
+    for (i < a.len) {
+        if (a.data[i] != c.data[i]) { ret false; }
+        i = i + 1;
+    }
+    ret true;
+}
+
+# the delay import tables, the delay import address table, the module handle
+# cells, the delay load thunks and the tail merges as pieces of the sections
+# they lie in, and the directory naming the descriptors, nothing for an
+# image that delays loading no DLL
+# ---
+# b:   the image being built
+# ret: nothing, or why the image was refused
+pub fun delays_out(b: *Build) err[Fail] {
+    if (table.count[Entry](dynamic.entries_of(b.img.dynamic, ?slot.DELAY_IAT)) == 0) { ret err[Fail].ok{}; }
+    val res_imports_of: res[Imports, Fail] = imports_of(b.img, ?DELAYED, b.width.shape.addr::u64);
+    if (sel res_imports_of.err) { ret err[Fail].err{res_imports_of.err}; }
+    var got:              Imports   = res_imports_of.ok;
+    val err_delays_tiled: err[Fail] = delays_tiled(b, ?got);
+    val err_rel:          err[Fail] = imports_dnit(?got);
+    if (sel err_delays_tiled.err) { ret err[Fail].err{fail.in_record(err_delays_tiled.err, DELAYED.record)}; }
+    if (sel err_rel.err)          { ret err_rel; }
+    ret err[Fail].ok{};
+}
+
+# where the tables a delay import reaches lie
+# ---
+# tables:  the delay import tables, where the descriptors start
+# home:    their offset from the image base
+# handles: the offset from the image base of the module handle cells
+# tails:   the address of the tail merges
+rec Delays {
+    tables:  Placed;
+    home:    u64;
+    handles: u64;
+    tails:   u64;
+}
+
+# the pieces of the delay imports `im` and the directory naming their
+# descriptors
+fun delays_tiled(b: *Build, im: *Imports) err[Fail] {
+    # find what was reserved and check each against its measure
+    val img:         *Image               = b.img;
+    val opt_tables:  opt[Id[Reservation]] = measured_of(img, ?DELAY_TABLES);
+    val opt_handles: opt[Id[Reservation]] = measured_of(img, ?DELAY_HANDLES);
+    val opt_tails:   opt[Id[Reservation]] = measured_of(img, ?DELAY_TAILS);
+    if (sel opt_tables.none)                                                          { ret err[Fail].err{fail.internal("the image reserved no delay import tables")}; }
+    if (sel opt_handles.none)                                                         { ret err[Fail].err{fail.internal("the image reserved no delay module handles")}; }
+    if (sel opt_tails.none)                                                           { ret err[Fail].err{fail.internal("the image reserved no delay tail merges")}; }
+    if (table.at[Reservation](?img.reserved.tables, opt_tables.some).size != im.size) { ret err[Fail].err{fail.internal("the delay import tables are not the size layout left for them")}; }
+    val n:            usize = vector.length[Run](?im.runs);
+    val handles_size: u64   = n::u64 * im.width;
+    if (table.at[Reservation](?img.reserved.tables, opt_handles.some).size != handles_size) { ret err[Fail].err{fail.internal("the delay module handles are not the size layout left for them")}; }
+
+    # where each lies, as offsets from the image base
+    val res_tables: res[Placed, Fail] = placed_of(img, opt_tables.some);
+    if (sel res_tables.err) { ret err[Fail].err{res_tables.err}; }
+    val res_home: res[u32, Fail] = spanned(b, res_tables.ok, im.size, DELAYED.record);
+    if (sel res_home.err) { ret err[Fail].err{res_home.err}; }
+    val res_handles: res[Placed, Fail] = placed_of(img, opt_handles.some);
+    if (sel res_handles.err) { ret err[Fail].err{res_handles.err}; }
+    val res_handles_rva: res[u32, Fail] = spanned(b, res_handles.ok, handles_size, "delay module handles");
+    if (sel res_handles_rva.err) { ret err[Fail].err{res_handles_rva.err}; }
+    val res_iat: res[Placed, Fail] = placed_of(img, im.iat);
+    if (sel res_iat.err) { ret err[Fail].err{res_iat.err}; }
+    val res_slots: res[u32, Fail] = spanned(b, res_iat.ok, im.slots, "delay import address table");
+    if (sel res_slots.err) { ret err[Fail].err{res_slots.err}; }
+    val res_tails: res[u64, Fail] = table_address(img, opt_tails.some);
+    if (sel res_tails.err) { ret err[Fail].err{res_tails.err}; }
+
+    # the descriptors, the lookup table and the names
+    val at:              Delays    = Delays{tables: res_tables.ok, home: res_home.ok::u64, handles: res_handles_rva.ok::u64, tails: res_tails.ok};
+    val err_descriptors: err[Fail] = delay_descriptors_tile(b, im, at, res_slots.ok::u64);
+    if (sel err_descriptors.err) { ret err_descriptors; }
+    var lookup:          Vector[u64] = vector.init[u64](b.a);
+    val err_slot_values: err[Fail]   = slot_values(b, im, at.home, ?lookup);
+    if (sel err_slot_values.err) {
+        val err_dropped: err[Fail] = vectors.dnit[u64](?lookup);
+        ret err_slot_values;
+    }
+    val err_lookup: err[Fail] = tile(b, at.tables.merged, at.tables.offset + im.lookup, im.slots, Piece.pointers{lookup});
+    if (sel err_lookup.err) { ret err_lookup; }
+    val err_names_tile: err[Fail] = names_tile(b, im, at.tables);
+    if (sel err_names_tile.err) { ret err_names_tile; }
+    val err_dlls_tile: err[Fail] = dlls_tile(b, im, at.tables);
+    if (sel err_dlls_tile.err) { ret err_dlls_tile; }
+
+    # the module handles start at zero
+    if (handles_size != 0) {
+        val res_zeros: res[Held, Fail] = zeros(b, handles_size);
+        if (sel res_zeros.err) { ret err[Fail].err{res_zeros.err}; }
+        val err_handles: err[Fail] = tile(b, res_handles.ok.merged, res_handles.ok.offset, handles_size, Piece.raw{Raw{bytes: res_zeros.ok, why: Why.opaque{}}});
+        if (sel err_handles.err) { ret err_handles; }
+    }
+
+    # the address slots, their thunks and the tail merges, then the directory
+    val err_addresses: err[Fail] = delay_addresses_tile(b, im, res_iat.ok);
+    if (sel err_addresses.err) { ret err_addresses; }
+    val err_thunks: err[Fail] = delay_thunks_tile(b, im, at.tails);
+    if (sel err_thunks.err) { ret err_thunks; }
+    val err_tails: err[Fail] = tails_tile(b, im, at, opt_tails.some);
+    if (sel err_tails.err) { ret err_tails; }
+    b.dirs[tables.IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT.value::usize] = DataDirectory{rva: res_home.ok, size: ((n + 1)::u64 * model.DELAY_SIZE)::u32};
+    ret unwind_tile(b);
+}
+
+# the unwind information the tail merges' function table entries name, none
+# where they hold packed unwind words
+fun unwind_tile(b: *Build) err[Fail] {
+    val opt_info: opt[Id[Reservation]] = measured_of(b.img, ?DELAY_UNWIND);
+    if (sel opt_info.none) { ret err[Fail].ok{}; }
+    val opt_unwind: opt[*coff_convention.TailUnwind] = coff_convention.tail_unwind(b.img.target.arch);
+    if (sel opt_unwind.none) { ret err[Fail].err{fail.about(fail.unsupported("the architecture has no delay tail merge unwinding"), b.img.target.arch.name)}; }
+    val res_placed: res[Placed, Fail] = placed_of(b.img, opt_info.some);
+    if (sel res_placed.err) { ret err[Fail].err{res_placed.err}; }
+    val size:      u64       = table.at[Reservation](?b.img.reserved.tables, opt_info.some).size;
+    var out:       Sink      = sink.init(b.a, LITTLE);
+    val err_bytes: err[Fail] = sink.bytes(?out, opt_unwind.some.info, opt_unwind.some.len);
+    ret raw_tile(b, ?out, err_bytes, res_placed.ok.merged, res_placed.ok.offset, size);
+}
+
+# a delay import descriptor per delayed DLL by rank, then the empty one
+# closing them, each naming its tables by their offsets from the image base.
+# the delay import address table starts at the image offset `iat`
+fun delay_descriptors_tile(b: *Build, im: *Imports, at: Delays, iat: u64) err[Fail] {
+    val n:        usize               = vector.length[Run](?im.runs);
+    var t:        Vector[DelayImport] = vector.init[DelayImport](b.a);
+    val err_grow: err[Fail]           = vectors.grow[DelayImport](?t, n + 1);
+    if (sel err_grow.err) {
+        val err_dropped: err[Fail] = vectors.dnit[DelayImport](?t);
+        ret err[Fail].err{err_grow.err};
+    }
+    var i: usize = 0;
+    for (i < n) {
+        val run: *Run = ?im.runs.data[i];
+        t.data[i] = DelayImport{
+            attributes: tables.DELAYLOAD_ATTR_RVA.value::u32,
+            name_rva:   (at.home + im.dlls + run.name)::u32,
+            module_rva: (at.handles + i::u64 * im.width)::u32,
+            thunk_rva:  (iat + run.first)::u32,
+            lookup_rva: (at.home + im.lookup + run.first)::u32,
+        };
+        i = i + 1;
+    }
+    ret tile(b, at.tables.merged, at.tables.offset, (n + 1)::u64 * model.DELAY_SIZE, Piece.delay_imports{t});
+}
+
+# what each delay import address slot holds until the binder writes over it:
+# the address of its delay load thunk, every slot that closes a run zero
+fun delay_addresses_tile(b: *Build, im: *Imports, iat: Placed) err[Fail] {
+    val count:    usize       = (im.slots / im.width)::usize;
+    var values:   Vector[u64] = vector.init[u64](b.a);
+    var err_fill: err[Fail]   = err[Fail].ok{};
+    if (count != 0) { err_fill = vectors.grow[u64](?values, count); }
+    var i: usize = 0;
+    for (sel err_fill.ok && i < vector.length[Lookup](?im.lookups)) {
+        val opt_slot_of: opt[*reserve.Slot] = reserve.slot_of(b.img.reserved, ?slot.DELAY_IAT, i::u32);
+        val res_thunk:   res[u64, Fail]     = layout.slot_address(b.img.layout, b.img.reserved, ?slot.DELAY_THUNK, i::u32);
+        i = i + 1;
+        if (sel opt_slot_of.none) {
+            err_fill = err[Fail].err{fail.internal("a delay import takes no address slot")};
+            brk;
+        }
+        if (sel res_thunk.err) {
+            err_fill = err[Fail].err{res_thunk.err};
+            brk;
+        }
+        values.data[(opt_slot_of.some.offset / im.width)::usize] = res_thunk.ok;
+    }
+    if (sel err_fill.err) {
+        val err_dropped: err[Fail] = vectors.dnit[u64](?values);
+        ret err_fill;
+    }
+    ret tile(b, iat.merged, iat.offset, im.slots, Piece.pointers{values});
+}
+
+# the delay load thunk of each delay import address slot, which names the
+# slot and goes to the tail merge of its DLL, the tail merges starting at
+# `tails`
+fun delay_thunks_tile(b: *Build, im: *Imports, tails: u64) err[Fail] {
+    # the slot table the thunks take and the template that writes them
+    val img:      *Image               = b.img;
+    val opt_held: opt[Id[Reservation]] = img.reserved.held[slot.DELAY_THUNK.at::usize];
+    if (sel opt_held.none) { ret err[Fail].err{fail.internal("the delay load thunks were never reserved")}; }
+    val rv:            *Reservation      = table.at[Reservation](?img.reserved.tables, opt_held.some);
+    val res_placed_of: res[Placed, Fail] = placed_of(img, opt_held.some);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+    val res_start: res[u64, Fail] = table_address(img, opt_held.some);
+    if (sel res_start.err) { ret err[Fail].err{res_start.err}; }
+    val res_chosen: res[*link_template.Template, Fail] = link_template.chosen(img.templates, ?slot.DELAY_THUNK_CODE, img.kind, ?img.settled.traits);
+    if (sel res_chosen.err) { ret err[Fail].err{res_chosen.err}; }
+    val res_tails: res[Tails, Fail] = tails_of(img);
+    if (sel res_tails.err) { ret err[Fail].err{res_tails.err}; }
+
+    # each thunk hands its slot and its DLL's tail merge on
+    val d:         *Dynamic      = img.dynamic;
+    val entries:   *Table[Entry] = dynamic.entries_of(d, ?slot.DELAY_IAT);
+    var out:       Sink          = sink.init(b.a, LITTLE);
+    var err_zeros: err[Fail]     = sink.zeros(?out, rv.size::usize);
+    var i:         usize         = 0;
+    for (sel err_zeros.ok && i < table.count[Entry](entries)) {
+        val aim:      dynamic.Aim    = table.at[Entry](entries, table.nth[Entry](i)).aim;
+        val res_own:  res[u64, Fail] = layout.slot_address(img.layout, img.reserved, ?slot.DELAY_THUNK, i::u32);
+        val res_cell: res[u64, Fail] = layout.slot_address(img.layout, img.reserved, ?slot.DELAY_IAT, i::u32);
+        i = i + 1;
+        if (!sel aim.imported) {
+            err_zeros = err[Fail].err{fail.internal("a delay import address slot aims at no import")};
+            brk;
+        }
+        if (sel res_own.err) {
+            err_zeros = err[Fail].err{res_own.err};
+            brk;
+        }
+        if (sel res_cell.err) {
+            err_zeros = err[Fail].err{res_cell.err};
+            brk;
+        }
+        val res_run: res[usize, Fail] = run_index(im, table.at[dynamic.Import](?d.imports, aim.imported).library);
+        if (sel res_run.err) {
+            err_zeros = err[Fail].err{res_run.err};
+            brk;
+        }
+        var bound: [2]link_template.Bound = [2]link_template.Bound{
+            link_template.Bound{target: ?link_template.SLOT, value: res_cell.ok},
+            link_template.Bound{target: ?link_template.DESTINATION, value: tails + res_run.ok::u64 * res_tails.ok.stride},
+        };
+        err_zeros = link_template.emit(img.relocs, res_chosen.ok, ?sink.data(?out)[(res_own.ok - res_start.ok)::usize], res_own.ok, ?bound[0], 2);
+    }
+    ret raw_tile(b, ?out, err_zeros, res_placed_of.ok.merged, res_placed_of.ok.offset, rv.size);
+}
+
+# the tail merge of each delayed DLL by rank, in the table `t`, which passes
+# its delay import descriptor and the address slot its thunk named to the
+# binder and goes to what it bound
+fun tails_tile(b: *Build, im: *Imports, at: Delays, t: Id[Reservation]) err[Fail] {
+    # the reservation holds one tail merge per delayed DLL
+    val img:       *Image           = b.img;
+    val n:         usize            = vector.length[Run](?im.runs);
+    val res_tails: res[Tails, Fail] = tails_of(img);
+    if (sel res_tails.err) { ret err[Fail].err{res_tails.err}; }
+    val size: u64 = n::u64 * res_tails.ok.stride;
+    if (table.at[Reservation](?img.reserved.tables, t).size != size) { ret err[Fail].err{fail.internal("the delay tail merges are not the size layout left for them")}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(img, t);
+    if (sel res_placed_of.err) { ret err[Fail].err{res_placed_of.err}; }
+
+    # the binder they call and the descriptors they pass
+    val binder:     str           = coff_convention.DELAYING.binder;
+    val missing:    Fail          = fail.about(fail.internal("the image places no binder its delay tail merges call"), binder);
+    val opt_binder: opt[Id[Name]] = intern.find(img.names, binder, str_len(binder));
+    if (sel opt_binder.none) { ret err[Fail].err{missing}; }
+    val res_binder: res[u64, Fail] = address_of(img, opt_binder.some, missing);
+    if (sel res_binder.err) { ret err[Fail].err{res_binder.err}; }
+    val res_descriptors: res[u64, Fail] = checked.add(Location{record: DELAYED.record}, table.at[Merged](?img.layout.merged, at.tables.merged).address, at.tables.offset);
+    if (sel res_descriptors.err) { ret err[Fail].err{res_descriptors.err}; }
+
+    # one per DLL by rank
+    var out:       Sink      = sink.init(b.a, LITTLE);
+    var err_zeros: err[Fail] = sink.zeros(?out, size::usize);
+    var k:         usize     = 0;
+    for (sel err_zeros.ok && k < n) {
+        val here:  u64                    = at.tails + k::u64 * res_tails.ok.stride;
+        var bound: [2]link_template.Bound = [2]link_template.Bound{
+            link_template.Bound{target: ?link_template.DESTINATION, value: res_descriptors.ok + k::u64 * model.DELAY_SIZE},
+            link_template.Bound{target: ?link_template.BINDER, value: res_binder.ok},
+        };
+        err_zeros = link_template.emit(img.relocs, res_tails.ok.template, ?sink.data(?out)[(k::u64 * res_tails.ok.stride)::usize], here, ?bound[0], 2);
+        k         = k + 1;
+    }
+    ret raw_tile(b, ?out, err_zeros, res_placed_of.ok.merged, res_placed_of.ok.offset, size);
+}

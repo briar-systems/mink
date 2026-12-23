@@ -1,0 +1,314 @@
+# the base relocations of a PE image, .reloc
+#
+# .reloc is a table the image reserves before layout, measured from the link's
+# loader relocation sites where layout puts them, and laid out last in a
+# segment of its own: one block per 4 KiB page, in address order, each padded
+# to a multiple of four bytes. the writer fills it from the same sites at the
+# addresses relocate filled in, which take the bytes layout left. an image the
+# loader may place anywhere and that holds no address to relocate still states
+# dynamic base and not relocations stripped, with no .reloc and a zero base
+# relocation directory, as there is nothing to fix up wherever the loader
+# places it (PE Format, The .reloc Section).
+
+use std.collections.sort;
+use std.types.bool.bool;
+use std.types.error.err;
+use std.types.option.opt;
+use std.types.result.res;
+use std.types.size.usize;
+use std.types.string.str;
+
+use A: std.allocator;
+use std.collections.vector;
+use std.collections.vector.Vector;
+
+use mink.base.fail;
+use mink.base.fail.Fail;
+use mink.base.table;
+use mink.base.table.Id;
+use mink.base.table.Table;
+use mink.base.vectors;
+use mink.format.coff.model.model;
+use mink.format.coff.model.model.Body;
+use mink.format.coff.model.model.Piece;
+use mink.format.coff.model.model.RelocBlock;
+use mink.format.coff.model.tables;
+use mink.link.coff.build.Build;
+use mink.link.coff.build.Width;
+use mink.link.coff.build.measured_of;
+use mink.link.coff.build.padding;
+use mink.link.coff.build.placed_of;
+use mink.link.coff.build.relocatable;
+use mink.link.coff.build.width_of;
+use mink.link.coff.delay.delay_sites;
+use mink.link.coff.hybrid.hybrid_sites;
+use mink.link.image.Image;
+use mink.link.layout;
+use mink.link.layout.Merged;
+use mink.link.layout.Placed;
+use mink.link.reserve;
+use mink.link.reserve.Reservation;
+use mink.link.reserve.Reserved;
+use mink.link.sites;
+use mink.link.sites.Site;
+use mink.model.section;
+
+# a base relocation block covers a page of 4 KiB, whatever the system's page
+val BLOCK_PAGE: u64 = 0x1000;
+val BLOCK_TYPE: u64 = 12;
+
+# the base relocation section: its name, the alignment of its blocks, and its
+# characteristics, discardable, as only the loader reads it while it maps
+# the image
+val     RELOC_NAME:            str = ".reloc";
+val     BLOCK_ALIGN:           u64 = 4;
+pub val RELOC_CHARACTERISTICS: u64 = tables.IMAGE_SCN_CNT_INITIALIZED_DATA.value | tables.IMAGE_SCN_MEM_DISCARDABLE.value | tables.IMAGE_SCN_MEM_READ.value;
+
+# the bytes the base relocations take, which follow the pages their sites lie
+# on once the image is laid out
+pub val BASE_RELOCATIONS: reserve.Measure = reserve.Measure{name: "base relocations"};
+
+# whether output section `id` is .reloc
+# ---
+# b:   the image being built
+# id:  the output section
+# ret: whether layout put .reloc in it
+pub fun holds_reloc(b: *Build, id: Id[Merged]) bool {
+    val opt_reloc: opt[Id[Merged]] = b.reloc;
+    ret sel opt_reloc.some && opt_reloc.some.index == id.index;
+}
+
+fun order_rva(x: *u64, y: *u64) i64 {
+    if (@x < @y) { ret -1; }
+    if (@x > @y) { ret 1; }
+    ret 0;
+}
+
+# the base relocation blocks of the `n` image offsets at `rvas`, ascending,
+# each of `type`, into `out`: one block per page, each entry the type in its
+# high four bits and the offset in the page below, an entry of type zero
+# padding a block to a multiple of four bytes
+fun blocks(a: *A.Allocator, rvas: *u64, n: usize, type: u64, out: *Vector[RelocBlock]) err[Fail] {
+    var i: usize = 0;
+    for (i < n) {
+        val rva:  u64 = rvas[i];
+        val page: u64 = rva & ~(BLOCK_PAGE - 1);
+        if (rva > 0xffff_ffff) { ret err[Fail].err{fail.valued(fail.overflow("a base relocation lies past 4 GiB of the image base"), rva::i128)}; }
+        var count: usize = vector.length[RelocBlock](out);
+        if (count == 0 || out.data[count - 1].page_rva::u64 != page) {
+            if (count != 0) {
+                val err_padded: err[Fail] = padded(?out.data[count - 1]);
+                if (sel err_padded.err) { ret err_padded; }
+            }
+            val err_out_pushed: err[Fail] = vectors.push[RelocBlock](out, RelocBlock{page_rva: page::u32, entries: vector.init[u16](a)});
+            if (sel err_out_pushed.err) { ret err[Fail].err{err_out_pushed.err}; }
+            count = count + 1;
+        }
+        val err_data_pushed: err[Fail] = vectors.push[u16](?out.data[count - 1].entries, ((type << BLOCK_TYPE) | (rva - page))::u16);
+        if (sel err_data_pushed.err) { ret err[Fail].err{err_data_pushed.err}; }
+        i = i + 1;
+    }
+    val count: usize = vector.length[RelocBlock](out);
+    if (count != 0) { ret padded(?out.data[count - 1]); }
+    ret err[Fail].ok{};
+}
+
+fun padded(k: *RelocBlock) err[Fail] {
+    if (vector.length[u16](?k.entries) % 2 == 0) { ret err[Fail].ok{}; }
+    val err_entries_pushed: err[Fail] = vectors.push[u16](?k.entries, (tables.IMAGE_REL_BASED_ABSOLUTE.value << BLOCK_TYPE)::u16);
+    if (sel err_entries_pushed.err) { ret err[Fail].err{err_entries_pushed.err}; }
+    ret err[Fail].ok{};
+}
+
+fun blocks_dnit(t: *Vector[RelocBlock]) err[Fail] {
+    var err_first: err[Fail] = err[Fail].ok{};
+    var i:         usize     = 0;
+    for (i < vector.length[RelocBlock](t)) {
+        err_first = fail.kept(err_first, vectors.dnit[u16](?t.data[i].entries));
+        i         = i + 1;
+    }
+    ret fail.kept(err_first, vectors.dnit[RelocBlock](t));
+}
+
+# the base relocation blocks of the `n` image addresses at `addresses`, each
+# of `type`, into `out`, in address order
+fun based(a: *A.Allocator, base: u64, addresses: *u64, n: usize, type: u64, out: *Vector[RelocBlock]) err[Fail] {
+    var rvas:        Vector[u64] = vector.init[u64](a);
+    val err_offsets: err[Fail]   = offsets(base, addresses, n, ?rvas);
+    var err_blocks:  err[Fail]   = err_offsets;
+    if (sel err_offsets.ok) { err_blocks = blocks(a, rvas.data, n, type, out); }
+    ret fail.kept(err_blocks, vectors.dnit[u64](?rvas));
+}
+
+# the offset of each of the `n` addresses at `addresses` from the image base
+# `base`, ascending, into `out`
+fun offsets(base: u64, addresses: *u64, n: usize, out: *Vector[u64]) err[Fail] {
+    val err_grow: err[Fail] = vectors.grow[u64](out, n);
+    if (sel err_grow.err) { ret err[Fail].err{err_grow.err}; }
+    var i: usize = 0;
+    for (i < n) {
+        if (addresses[i] < base) { ret err[Fail].err{fail.valued(fail.internal("a base relocation lies below the image base"), addresses[i]::i128)}; }
+        out.data[i] = addresses[i] - base;
+        i           = i + 1;
+    }
+    sort.sort_by[u64](out.data, n, order_rva);
+    ret err[Fail].ok{};
+}
+
+# the address of each loader relocation site of the laid out image `img`,
+# into `out`, where layout put it
+fun laid_sites(img: *Image, out: *Vector[u64]) err[Fail] {
+    val list:     *Vector[Site] = ?img.sites.list;
+    val err_grow: err[Fail]     = vectors.grow[u64](out, vector.length[Site](list));
+    if (sel err_grow.err) { ret err[Fail].err{err_grow.err}; }
+    var i: usize = 0;
+    for (i < vector.length[Site](list)) {
+        val s:           *Site     = ?list.data[i];
+        val err_rebased: err[Fail] = rebased(s);
+        if (sel err_rebased.err) { ret err[Fail].err{fail.in_indexed(err_rebased.err, "loader relocation site", i::u64)}; }
+        val res_position: res[layout.Position, Fail] = sites.position(img.layout, img.pieces, img.reserved, s);
+        if (sel res_position.err) { ret err[Fail].err{fail.in_indexed(res_position.err, "loader relocation site", i::u64)}; }
+        out.data[i] = res_position.ok.address;
+        i           = i + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+# the address of each loader relocation site of the relocated image `img`,
+# into `out`, as relocate filled it in
+fun filled_sites(img: *Image, out: *Vector[u64]) err[Fail] {
+    val err_filled: err[Fail] = sites.addressed(img.sites);
+    if (sel err_filled.err) { ret err_filled; }
+    val list:     *Vector[Site] = ?img.sites.list;
+    val err_grow: err[Fail]     = vectors.grow[u64](out, vector.length[Site](list));
+    if (sel err_grow.err) { ret err[Fail].err{err_grow.err}; }
+    var i: usize = 0;
+    for (i < vector.length[Site](list)) {
+        val s:           *Site     = ?list.data[i];
+        val err_rebased: err[Fail] = rebased(s);
+        if (sel err_rebased.err) { ret err[Fail].err{fail.in_indexed(err_rebased.err, "loader relocation site", i::u64)}; }
+        out.data[i] = s.address;
+        i           = i + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+# refused for a site the loader binds or one holding a thread pointer
+# offset, which a base relocation cannot state
+fun rebased(s: *Site) err[Fail] {
+    if (sel s.kind.bind) { ret err[Fail].err{fail.internal("a PE image binds an address only in its import address table, never at a loader relocation site")}; }
+    if (s.thread)        { ret err[Fail].err{fail.internal("a PE base relocation moves an address, never a thread pointer offset")}; }
+    ret err[Fail].ok{};
+}
+
+# the bytes the base relocations of the laid out image `img` take, its sites
+# grouped by page
+# ---
+# img: the laid out image
+# ret: the bytes its base relocations take, or why the image was refused
+pub fun base_relocations(img: *Image) res[u64, Fail] {
+    val res_width_of: res[*Width, Fail] = width_of(img.target.arch);
+    if (sel res_width_of.err) { ret res[u64, Fail].err{res_width_of.err}; }
+    val a:                 *A.Allocator       = img.inputs.a;
+    var at:                Vector[u64]        = vector.init[u64](a);
+    var made:              Vector[RelocBlock] = vector.init[RelocBlock](a);
+    val err_laid_sites:    err[Fail]          = laid_sites(img, ?at);
+    var err_written_sites: err[Fail]          = err_laid_sites;
+    if (sel err_laid_sites.ok) { err_written_sites = written_sites(img, ?at); }
+    var err_based: err[Fail] = err_written_sites;
+    if (sel err_written_sites.ok) { err_based = based(a, img.layout.base, at.data, vector.length[u64](?at), res_width_of.ok.based.value, ?made); }
+    val size: u64 = model.blocks_len(?made);
+    err_based = fail.kept(err_based, vectors.dnit[u64](?at));
+    err_based = fail.kept(err_based, blocks_dnit(?made));
+    if (sel err_based.err) { ret res[u64, Fail].err{err_based.err}; }
+    ret res[u64, Fail].ok{size};
+}
+
+# the output section layout put .reloc in, none when the image reserved none
+# ---
+# img: the laid out image
+# ret: the output section, or why the image was refused
+pub fun reloc_of(img: *Image) res[opt[Id[Merged]], Fail] {
+    val opt_measured_of: opt[Id[Reservation]] = measured_of(img, ?BASE_RELOCATIONS);
+    if (sel opt_measured_of.none) { ret res[opt[Id[Merged]], Fail].ok{opt[Id[Merged]].none{}}; }
+    val res_placed_of: res[Placed, Fail] = placed_of(img, opt_measured_of.some);
+    if (sel res_placed_of.err) { ret res[opt[Id[Merged]], Fail].err{res_placed_of.err}; }
+    ret res[opt[Id[Merged]], Fail].ok{opt[Id[Merged]].some{res_placed_of.ok.merged}};
+}
+
+# the bytes of .reloc, `raw` in the file: the blocks of the link's loader
+# relocation sites at the addresses relocate filled in, which are the size
+# layout left for them, then zeros
+# ---
+# b:   the image being built
+# m:   the output section of .reloc
+# raw: the bytes it takes in the file
+# ret: the section's body, or why the image was refused
+pub fun reloc_body(b: *Build, m: *Merged, raw: u64) res[Body, Fail] {
+    # the sites as relocate filled them
+    var at:               Vector[u64] = vector.init[u64](b.a);
+    val err_filled_sites: err[Fail]   = filled_sites(b.img, ?at);
+    if (sel err_filled_sites.err) {
+        val err_dropped: err[Fail] = vectors.dnit[u64](?at);
+        ret res[Body, Fail].err{err_filled_sites.err};
+    }
+
+    # with the tables' own sites, grouped into blocks
+    var made:              Vector[RelocBlock] = vector.init[RelocBlock](b.a);
+    val err_written_sites: err[Fail]          = written_sites(b.img, ?at);
+    var err_based:         err[Fail]          = err_written_sites;
+    if (sel err_written_sites.ok) { err_based = based(b.a, b.base, at.data, vector.length[u64](?at), b.width.based.value, ?made); }
+    err_based = fail.kept(err_based, vectors.dnit[u64](?at));
+    if (sel err_based.err) {
+        val err_dropped: err[Fail] = blocks_dnit(?made);
+        ret res[Body, Fail].err{err_based.err};
+    }
+    if (model.blocks_len(?made) != m.size) {
+        val err_dropped: err[Fail] = blocks_dnit(?made);
+        ret res[Body, Fail].err{fail.internal("the base relocations are not the size layout left for them")};
+    }
+
+    # the blocks as a piece the section owns, then zeros
+    var tiles:            Table[Piece]         = table.init[Piece](b.a);
+    val res_tiles_pushed: res[Id[Piece], Fail] = table.push[Piece](?tiles, Piece.relocations{made});
+    if (sel res_tiles_pushed.err) {
+        val err_dropped: err[Fail] = blocks_dnit(?made);
+        ret res[Body, Fail].err{res_tiles_pushed.err};
+    }
+    val err_pad: err[Fail] = padding(b, ?tiles, raw - m.size);
+    if (sel err_pad.err) {
+        val err_dropped: err[Fail] = model.pieces_dnit(?tiles);
+        ret res[Body, Fail].err{err_pad.err};
+    }
+    ret res[Body, Fail].ok{Body.tiled{tiles}};
+}
+
+# the base relocation sites of the tables the image writer fills of `img`
+# into `out`: the ARM64EC tables' and the delay import address table's
+fun written_sites(img: *Image, out: *Vector[u64]) err[Fail] {
+    val err_hybrid_sites: err[Fail] = hybrid_sites(img, out);
+    if (sel err_hybrid_sites.err) { ret err_hybrid_sites; }
+    ret delay_sites(img, out);
+}
+
+# reserve .reloc in an image the loader may place anywhere, measured once
+# addresses are known and laid out last, in a segment of its own
+# ---
+# in:  what a declarer reads of the link
+# out: the reservations to add to
+# ret: nothing, or why the reservation was refused
+pub fun declare_base_relocations(in: *reserve.In, out: *Reserved) err[Fail] {
+    if (!relocatable(in.kind)) { ret err[Fail].ok{}; }
+    val res_declare: res[Id[Reservation], Fail] = reserve.declare(in, out, reserve.Shape{
+        name:      RELOC_NAME,
+        kind:      ?section.RODATA,
+        flags:     section.ALLOC,
+        align:     BLOCK_ALIGN,
+        sizing:    reserve.Sizing.measured{?BASE_RELOCATIONS},
+        placement: reserve.Placement.own_segment{"base relocations"},
+        limit:     0xffff_ffff,
+        reason:    "the base relocations pass 4 GiB",
+    });
+    if (sel res_declare.err) { ret err[Fail].err{res_declare.err}; }
+    ret err[Fail].ok{};
+}

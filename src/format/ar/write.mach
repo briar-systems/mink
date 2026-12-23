@@ -4,7 +4,9 @@
 # archive is built from members and their neutral objects in one of the
 # variants below, with a symbol table of the defined global symbols and a long
 # name table where the variant needs one. a symbol table holds 64 bit offsets
-# when a member header lies past 4 GiB.
+# when a member header lies past 4 GiB. the symbols of ARM64EC and x64 members
+# go to the EC symbol map, which only a variant with a second linker member
+# has.
 
 use std.collections.sort;
 use std.collections.vector;
@@ -18,9 +20,11 @@ use std.types.result.res;
 use std.types.size.usize;
 use std.types.string.str;
 use std.types.string.str_len;
+use std.types.string.str_view;
 use std.types.view.View;
 
 use A: std.allocator;
+use std.allocator.page;
 use std.memory;
 
 use mink.base.checked;
@@ -40,12 +44,12 @@ use mink.bytes.sink.Sink;
 use mink.bytes.strtab;
 use mink.bytes.strtab.Convention;
 use mink.bytes.strtab.Strtab;
-use mink.catalog.arch;
-use mink.catalog.kind;
 use mink.format.ar.model;
 use mink.format.ar.model.Archive;
 use mink.format.ar.model.Member;
 use mink.format.ar.model.Role;
+use mink.format.ar.read;
+use mink.format.contract;
 use mink.model.object;
 use mink.model.object.Object;
 use mink.model.object.Symbol;
@@ -54,7 +58,6 @@ use mink.model.symbol;
 # an archive variant a new archive is written in
 # ---
 # name:    how it is spelled
-# thin:    whether members are references to files rather than copies
 # bsd:     whether names too long for the header travel inline and the symbol
 #          table is a ranlib one
 # narrow:  the role of its symbol table with 32 bit offsets
@@ -64,35 +67,58 @@ use mink.model.symbol;
 #          is the first linker member. the second holds the symbols sorted by
 #          name, each with the 1 based index of its member, little endian, and
 #          both take 32 bit offsets only
+# term:    the byte that ends each name of the long name table
+# slashed: whether a slash closes each name of the long name table before its
+#          terminator
+# align:   what each member's contents are aligned to, its name then inline
+#          and padded and its body padded, both inside the size its header
+#          states. zero where members start at even offsets and no more
 pub rec Variant {
     name:    str;
-    thin:    bool;
     bsd:     bool;
     narrow:  *Role;
     wide:    *Role;
     order:   Order;
     linker2: bool;
+    term:    u8;
+    slashed: bool;
+    align:   usize;
 }
 
-pub val GNU_AR:     Variant = Variant{name: "gnu", thin: false, bsd: false, narrow: ?model.SYMTAB, wide: ?model.SYMTAB64, order: BIG};
-pub val GNU_THIN:   Variant = Variant{name: "gnu-thin", thin: true, bsd: false, narrow: ?model.SYMTAB, wide: ?model.SYMTAB64, order: BIG};
-pub val BSD_AR:     Variant = Variant{name: "bsd", thin: false, bsd: true, narrow: ?model.SYMDEF, wide: ?model.SYMDEF64, order: LITTLE};
-pub val WINDOWS_AR: Variant = Variant{name: "windows", thin: false, bsd: false, narrow: ?model.SYMTAB, wide: ?model.SYMTAB64, order: BIG, linker2: true};
+# the variants a new archive is written in: GNU, BSD as darwin reads it, its
+# members 8 byte aligned for 64 bit ones, and the Windows one with its second
+# linker member. every member is a copy, as a thin archive is only ever read
+pub val GNU_AR: Variant = Variant{name: "gnu", bsd: false, narrow: ?model.SYMTAB, wide: ?model.SYMTAB64, order: BIG, term: strtab.NEWLINE, slashed: true};
+# the BSD variant, its members 8 byte aligned as darwin reads them
+pub val BSD_AR: Variant = Variant{name: "bsd", bsd: true, narrow: ?model.SYMDEF, wide: ?model.SYMDEF64, order: LITTLE, align: 8};
+# the Windows variant, with a second linker member and an EC symbol map
+pub val WINDOWS_AR: Variant = Variant{name: "windows", bsd: false, narrow: ?model.SYMTAB, wide: ?model.SYMTAB64, order: BIG, linker2: true, term: strtab.NUL};
+
+# which of an archive's symbol indexes list a member's symbols: the symbol
+# table, the EC symbol map, or both, as the descriptor members of an ARM64EC
+# import library are in
+pub val SYMBOL_MAP: u8 = 0;
+# a member listed in the EC symbol map
+pub val EC_MAP: u8 = 1;
+# a member listed in both
+pub val BOTH_MAPS: u8 = 2;
 
 # a member to write
 # ---
 # name:   the member's name
-# data:   its bytes, whose length a thin archive records and nothing more
+# data:   its bytes
 # object: the neutral object read from the bytes, nil when the member defines
 #         no symbols or names them itself
 # names:  the symbols the member defines, for a member with no neutral object
 # count:  how many names there are
+# map:    where its symbols are listed, SYMBOL_MAP, EC_MAP or BOTH_MAPS
 pub rec Source {
     name:   Bytes;
     data:   Bytes;
     object: *Object;
     names:  *Bytes;
     count:  usize;
+    map:    u8;
 }
 
 # a defined global symbol and the member that defines it. a versioned symbol
@@ -148,6 +174,8 @@ fun clean(name: Bytes) bool {
 #              when the variant has none
 # second_body: the size of its body
 # longs:       the size of the long name member, zero when there is none
+# ec:          the size of the EC symbol map member, header and pad included, zero
+#              when there is none
 pub rec Layout {
     wide:        bool;
     body:        u64;
@@ -155,6 +183,7 @@ pub rec Layout {
     second:      u64;
     second_body: u64;
     longs:       u64;
+    ec:          u64;
 }
 
 # the model written as it was read
@@ -209,6 +238,7 @@ fun replay(arch: *Archive, out: *Sink) err[Fail] {
 # what building holds until the archive is written
 rec Scratch {
     syms:    Vector[Sym];
+    ec:      Vector[Sym];
     sorted:  Vector[Sym];
     ids:     Vector[u32];
     sizes:   Vector[u64];
@@ -216,21 +246,25 @@ rec Scratch {
     longs:   Strtab;
 }
 
-# empty scratch whose vectors and long name table allocate from `a`
-fun scratch(a: *A.Allocator) Scratch {
+# empty scratch of the variant `v` whose vectors and long name table allocate
+# from `a`
+fun scratch(a: *A.Allocator, v: *Variant) Scratch {
     ret Scratch{
         syms:    vector.init[Sym](a),
+        ec:      vector.init[Sym](a),
         sorted:  vector.init[Sym](a),
         ids:     vector.init[u32](a),
         sizes:   vector.init[u64](a),
         offsets: vector.init[u64](a),
-        longs:   strtab.init(a, Convention{lead: false, term: strtab.NEWLINE}),
+        longs:   strtab.init(a, Convention{lead: false, term: v.term}),
     };
 }
 
 # give everything `s` holds back, reporting the first refusal
 fun dnit(s: *Scratch) err[Fail] {
-    var err_first:           err[Fail] = vectors.dnit[Sym](?s.syms);
+    var err_first:       err[Fail] = vectors.dnit[Sym](?s.syms);
+    val err_ec_released: err[Fail] = vectors.dnit[Sym](?s.ec);
+    if (sel err_first.ok && sel err_ec_released.err) { err_first = err_ec_released; }
     val err_sorted_released: err[Fail] = vectors.dnit[Sym](?s.sorted);
     if (sel err_first.ok && sel err_sorted_released.err) { err_first = err_sorted_released; }
     val err_ids_released: err[Fail] = vectors.dnit[u32](?s.ids);
@@ -246,7 +280,7 @@ fun dnit(s: *Scratch) err[Fail] {
 
 # an archive of the `count` sources in the variant `v`
 pub fun build(a: *A.Allocator, v: *Variant, sources: *Source, count: usize) res[Sink, Fail] {
-    var s:       Scratch         = scratch(a);
+    var s:       Scratch         = scratch(a, v);
     val res_out: res[Sink, Fail] = assemble(a, v, sources, count, ?s);
     val err_rel: err[Fail]       = dnit(?s);
     if (sel res_out.err) { ret res_out; }
@@ -273,44 +307,39 @@ fun assemble(a: *A.Allocator, v: *Variant, sources: *Source, count: usize, s: *S
         if (src.object != nil && src.count != 0) {
             ret res[Sink, Fail].err{fail.in_indexed(fail.malformed("member names its symbols twice"), "member", i::u64)};
         }
+        if (src.map != SYMBOL_MAP && !v.linker2) {
+            ret res[Sink, Fail].err{fail.in_indexed(fail.unsupported("the archive variant has no EC symbol map"), "member", i::u64)};
+        }
         if (src.object != nil) {
-            val err_gather: err[Fail] = gather(s, src.object, i);
+            val err_gather: err[Fail] = gather(s, src.object, i, src.map);
             if (sel err_gather.err) { ret res[Sink, Fail].err{err_gather.err}; }
         }
         val err_gather_names: err[Fail] = gather_names(s, src, i);
         if (sel err_gather_names.err) { ret res[Sink, Fail].err{err_gather_names.err}; }
         i = i + 1;
     }
-    val syms: *Sym = s.syms.data;
-    i = 0;
-    for (i < vector.length[Sym](?s.syms)) {
-        nsyms = nsyms + 1;
-        val res_sum: res[u64, Fail] = checked.add(at, nbytes, spelled_len(?syms[i])::u64 + 1);
-        if (sel res_sum.err) { ret res[Sink, Fail].err{res_sum.err}; }
-        nbytes = res_sum.ok;
-        i      = i + 1;
-    }
+    val res_listed: res[u64, Fail] = name_bytes(?s.syms);
+    if (sel res_listed.err) { ret res[Sink, Fail].err{res_listed.err}; }
+    nsyms  = vector.length[Sym](?s.syms)::u64;
+    nbytes = res_listed.ok;
+    val res_ec: res[u64, Fail] = ec_size(?s.ec);
+    if (sel res_ec.err) { ret res[Sink, Fail].err{res_ec.err}; }
 
     i = 0;
     for (i < count) {
         val src:        *Source = ?sources[i];
-        var inline_len: usize   = 0;
-        if (v.bsd && !fits(v, src.name)) { inline_len = src.name.len; }
-        or (!v.bsd && !fits(v, src.name)) {
-            val res_long_name: res[Id[Name], Fail] = long_name(a, s, src.name);
+        val inline_len: usize   = inline_name(v, src.name);
+        if (!v.bsd && !fits(v, src.name)) {
+            val res_long_name: res[Id[Name], Fail] = long_name(a, v, s, src.name);
             if (sel res_long_name.err) { ret res[Sink, Fail].err{fail.in_indexed(res_long_name.err, "member", i::u64)}; }
             val err_pushed: err[Fail] = vectors.push[u32](?s.ids, res_long_name.ok.index);
             if (sel err_pushed.err) { ret res[Sink, Fail].err{err_pushed.err}; }
         }
-        var disk: u64 = model.HEADER_LEN::u64;
-        if (!v.thin) {
-            val res_body: res[u64, Fail] = checked.add(at, inline_len::u64, src.data.len::u64);
-            if (sel res_body.err) { ret res[Sink, Fail].err{res_body.err}; }
-            val res_tot: res[u64, Fail] = checked.add(at, disk, res_body.ok + (res_body.ok & 1));
-            if (sel res_tot.err) { ret res[Sink, Fail].err{res_tot.err}; }
-            disk = res_tot.ok;
-        }
-        val err_sizes_pushed: err[Fail] = vectors.push[u64](?s.sizes, disk);
+        val res_body: res[u64, Fail] = checked.add(at, inline_len::u64, aligned(v, src.data.len::u64));
+        if (sel res_body.err) { ret res[Sink, Fail].err{res_body.err}; }
+        val res_disk: res[u64, Fail] = checked.add(at, model.HEADER_LEN::u64, res_body.ok + (res_body.ok & 1));
+        if (sel res_disk.err) { ret res[Sink, Fail].err{res_disk.err}; }
+        val err_sizes_pushed: err[Fail] = vectors.push[u64](?s.sizes, res_disk.ok);
         if (sel err_sizes_pushed.err) { ret res[Sink, Fail].err{err_sizes_pushed.err}; }
         i = i + 1;
     }
@@ -321,7 +350,7 @@ fun assemble(a: *A.Allocator, v: *Variant, sources: *Source, count: usize, s: *S
         longs = strtab.size(?s.longs);
     }
 
-    val res_lay: res[Layout, Fail] = lay_out(v, s.sizes.data, count, nsyms, nbytes, longs, ?s.offsets);
+    val res_lay: res[Layout, Fail] = placed(v, s.sizes.data, count, nsyms, nbytes, longs, res_ec.ok, ?s.offsets);
     if (sel res_lay.err) { ret res[Sink, Fail].err{res_lay.err}; }
     if (v.linker2 && (res_lay.ok.wide || count > 0xffff)) {
         ret res[Sink, Fail].err{fail.in_record(fail.overflow("member offset or number does not fit the linker member"), "archive layout")};
@@ -329,18 +358,50 @@ fun assemble(a: *A.Allocator, v: *Variant, sources: *Source, count: usize, s: *S
     ret emit(a, v, sources, count, s, res_lay.ok, nsyms);
 }
 
-# the long name table entry of `name`, which ends with a slash
-fun long_name(a: *A.Allocator, s: *Scratch, name: Bytes) res[Id[Name], Fail] {
+# the bytes the names of `syms` take, each with its terminator
+fun name_bytes(syms: *Vector[Sym]) res[u64, Fail] {
+    val at:    Location = Location{record: "archive layout"};
+    val items: *Sym     = syms.data;
+    var total: u64      = 0;
+    var i:     usize    = 0;
+    for (i < vector.length[Sym](syms)) {
+        val res_sum: res[u64, Fail] = checked.add(at, total, spelled_len(?items[i])::u64 + 1);
+        if (sel res_sum.err) { ret res_sum; }
+        total = res_sum.ok;
+        i     = i + 1;
+    }
+    ret res[u64, Fail].ok{total};
+}
+
+# the size of the body of the EC symbol map of `syms`: a count, the member
+# numbers, then the names. zero for none, which writes no map
+fun ec_size(syms: *Vector[Sym]) res[u64, Fail] {
+    val at: Location = Location{record: "ec symbol map"};
+    val n:  u64      = vector.length[Sym](syms)::u64;
+    if (n == 0) { ret res[u64, Fail].ok{0}; }
+    val res_names: res[u64, Fail] = name_bytes(syms);
+    if (sel res_names.err) { ret res_names; }
+    val res_indexes: res[u64, Fail] = checked.mul(at, 2, n);
+    if (sel res_indexes.err) { ret res_indexes; }
+    val res_head: res[u64, Fail] = checked.add(at, 4, res_indexes.ok);
+    if (sel res_head.err) { ret res_head; }
+    ret checked.add(at, res_head.ok, res_names.ok);
+}
+
+# the long name table entry of `name` in the variant `v`
+fun long_name(a: *A.Allocator, v: *Variant, s: *Scratch, name: Bytes) res[Id[Name], Fail] {
     var joined:           Sink      = sink.init(a, BIG);
     val err_name_written: err[Fail] = sink.bytes(?joined, name.data, name.len);
     if (sel err_name_written.err) {
         val err_dropped: err[Fail] = sink.dnit(?joined);
         ret res[Id[Name], Fail].err{err_name_written.err};
     }
-    val err_slash_written: err[Fail] = sink.u8(?joined, '/');
-    if (sel err_slash_written.err) {
-        val err_dropped: err[Fail] = sink.dnit(?joined);
-        ret res[Id[Name], Fail].err{err_slash_written.err};
+    if (v.slashed) {
+        val err_slash_written: err[Fail] = sink.u8(?joined, '/');
+        if (sel err_slash_written.err) {
+            val err_dropped: err[Fail] = sink.dnit(?joined);
+            ret res[Id[Name], Fail].err{err_slash_written.err};
+        }
     }
     val res_longs_added: res[Id[Name], Fail] = strtab.add(?s.longs, sink.data(?joined), sink.len(?joined));
     val err_rel:         err[Fail]           = sink.dnit(?joined);
@@ -349,27 +410,38 @@ fun long_name(a: *A.Allocator, s: *Scratch, name: Bytes) res[Id[Name], Fail] {
     ret res_longs_added;
 }
 
-# the defined global symbols of `o`, which member `index` holds
-fun gather(s: *Scratch, o: *Object, index: usize) err[Fail] {
+# list `entry` in each index `map` names
+fun list(s: *Scratch, entry: Sym, map: u8) err[Fail] {
+    if (map != EC_MAP) {
+        val err_pushed: err[Fail] = vectors.push[Sym](?s.syms, entry);
+        if (sel err_pushed.err) { ret err_pushed; }
+    }
+    if (map == SYMBOL_MAP) { ret err[Fail].ok{}; }
+    ret vectors.push[Sym](?s.ec, entry);
+}
+
+# the defined global symbols of `o`, which member `index` holds, listed as
+# `map` says
+fun gather(s: *Scratch, o: *Object, index: usize, map: u8) err[Fail] {
     val items: *Symbol = table.items[Symbol](?o.symbols);
     var k:     usize   = 0;
     for (k < table.count[Symbol](?o.symbols)) {
         val sy: Symbol = items[k];
         if (symbol.binds(sy.binding, symbol.EXTERNAL) && !(sel sy.def.undefined)) {
             val given: View  = object.name_of(o, sy.name);
-            val name:  Bytes = Bytes{data: given.data, len: given.len};
+            val name:  Bytes = given;
             var entry: Sym   = Sym{name: name, member: index};
             if (sel sy.version.some) {
                 val vname: View = object.name_of(o, sy.version.some.name);
-                entry.version = Bytes{data: vname.data, len: vname.len};
+                entry.version = vname;
                 entry.ats     = 1;
                 if (sy.version.some.default) { entry.ats = 2; }
             }
             if (!clean(entry.name) || !clean(entry.version)) {
                 ret err[Fail].err{fail.in_indexed(fail.malformed("symbol name holds a NUL byte"), "member", index::u64)};
             }
-            val err_pushed: err[Fail] = vectors.push[Sym](?s.syms, entry);
-            if (sel err_pushed.err) { ret err[Fail].err{err_pushed.err}; }
+            val err_listed: err[Fail] = list(s, entry, map);
+            if (sel err_listed.err) { ret err_listed; }
         }
         k = k + 1;
     }
@@ -388,8 +460,8 @@ fun gather_names(s: *Scratch, src: *Source, index: usize) err[Fail] {
             }
             n = n + 1;
         }
-        val err_pushed: err[Fail] = vectors.push[Sym](?s.syms, Sym{name: name, member: index});
-        if (sel err_pushed.err) { ret err[Fail].err{err_pushed.err}; }
+        val err_listed: err[Fail] = list(s, Sym{name: name, member: index}, src.map);
+        if (sel err_listed.err) { ret err_listed; }
         k = k + 1;
     }
     ret err[Fail].ok{};
@@ -405,6 +477,25 @@ fun fits(v: *Variant, name: Bytes) bool {
         i = i + 1;
     }
     ret true;
+}
+
+# `n` rounded up to the variant's member alignment, `n` itself where it states
+# none
+fun aligned(v: *Variant, n: u64) u64 {
+    if (v.align == 0) { ret n; }
+    val a: u64 = v.align::u64;
+    ret (n + a - 1) / a * a;
+}
+
+# how many bytes a member named `name` spends on an inline name before its
+# data, zero where the name is in the header or the long name table. where
+# members are aligned every name is inline, padded so the data starts aligned,
+# as a header alone is not a multiple of the alignment
+fun inline_name(v: *Variant, name: Bytes) usize {
+    if (!v.bsd)        { ret 0; }
+    if (v.align != 0)  { ret (aligned(v, (model.HEADER_LEN + name.len)::u64) - model.HEADER_LEN::u64)::usize; }
+    if (fits(v, name)) { ret 0; }
+    ret name.len;
 }
 
 # the size of the name of the symbol table so its body starts 8 aligned
@@ -448,14 +539,25 @@ fun second_size(count: usize, nsyms: u64, nbytes: u64) res[u64, Fail] {
     ret checked.add(at, res_indexes_added.ok, nbytes);
 }
 
-# the placement of members of `sizes` bytes each, on disk with their headers
-pub fun lay_out(v: *Variant, sizes: *u64, count: usize, nsyms: u64, nbytes: u64, longs: u64, offsets: *Vector[u64]) res[Layout, Fail] {
+# the placement of members of `sizes` bytes each, on disk with their headers,
+# after an EC symbol map
+# ---
+# v:       the variant
+# sizes:   the bytes each member takes
+# count:   how many members there are
+# nsyms:   how many symbols the symbol table lists
+# nbytes:  the bytes of their names, terminators included
+# longs:   the size of the long name table, zero for none
+# ec:      the bytes of the EC symbol map's body, zero for none
+# offsets: takes the offset of each member's header
+# ret:     the placement, or an overflow failure past the size of a u64
+fun placed(v: *Variant, sizes: *u64, count: usize, nsyms: u64, nbytes: u64, longs: u64, ec: u64, offsets: *Vector[u64]) res[Layout, Fail] {
     val at:    Location = Location{record: "archive layout"};
     var wide:  bool     = false;
     var tries: usize    = 0;
     for (tries < 2) {
         vector.clear[u64](offsets);
-        val res_table_size: res[u64, Fail] = table_size(v, wide, nsyms, nbytes);
+        val res_table_size: res[u64, Fail] = table_size(v, wide, nsyms, aligned(v, nbytes));
         if (sel res_table_size.err) { ret res[Layout, Fail].err{res_table_size.err}; }
         var role: *Role = v.narrow;
         if (wide) { role = v.wide; }
@@ -480,11 +582,19 @@ pub fun lay_out(v: *Variant, sizes: *u64, count: usize, nsyms: u64, nbytes: u64,
             if (sel res_u64_added.err) { ret res[Layout, Fail].err{res_u64_added.err}; }
             lt = res_u64_added.ok;
         }
+        var mapped: u64 = 0;
+        if (ec != 0) {
+            val res_u64_added: res[u64, Fail] = checked.add(at, ec + (ec & 1), model.HEADER_LEN::u64);
+            if (sel res_u64_added.err) { ret res[Layout, Fail].err{res_u64_added.err}; }
+            mapped = res_u64_added.ok;
+        }
         val res_tables: res[u64, Fail] = checked.add(at, res_mem.ok, sec);
         if (sel res_tables.err) { ret res[Layout, Fail].err{res_tables.err}; }
         val res_head: res[u64, Fail] = checked.add(at, res_tables.ok, lt);
         if (sel res_head.err) { ret res[Layout, Fail].err{res_head.err}; }
-        val res_start: res[u64, Fail] = checked.add(at, res_head.ok, model.MAGIC_LEN::u64);
+        val res_named: res[u64, Fail] = checked.add(at, res_head.ok, mapped);
+        if (sel res_named.err) { ret res[Layout, Fail].err{res_named.err}; }
+        val res_start: res[u64, Fail] = checked.add(at, res_named.ok, model.MAGIC_LEN::u64);
         if (sel res_start.err) { ret res[Layout, Fail].err{res_start.err}; }
         var pos: u64   = res_start.ok;
         var i:   usize = 0;
@@ -497,7 +607,7 @@ pub fun lay_out(v: *Variant, sizes: *u64, count: usize, nsyms: u64, nbytes: u64,
             i   = i + 1;
         }
         if (wide || count == 0 || offsets.data[count - 1] <= 0xffff_ffffu64) {
-            ret res[Layout, Fail].ok{Layout{wide: wide, body: res_table_size.ok, symtab: res_mem.ok, second: sec, second_body: body, longs: lt}};
+            ret res[Layout, Fail].ok{Layout{wide: wide, body: res_table_size.ok, symtab: res_mem.ok, second: sec, second_body: body, longs: lt, ec: mapped}};
         }
         wide  = true;
         tries = tries + 1;
@@ -517,12 +627,10 @@ fun emit(a: *A.Allocator, v: *Variant, sources: *Source, count: usize, s: *Scrat
 }
 
 # the archive to `out`: magic, symbol table, the second linker member when `v`
-# has one, the long name table when a name needs it, then each member header
-# and, outside a thin archive, its body
+# has one, the long name table when a name needs it, the EC symbol map when a
+# member is in it, then each member header and body
 fun emit_into(v: *Variant, sources: *Source, count: usize, s: *Scratch, lay: Layout, nsyms: u64, out: *Sink) err[Fail] {
-    var magic: *u8 = ?model.MAGIC_ARCH[0];
-    if (v.thin) { magic = ?model.MAGIC_THIN[0]; }
-    val err_magic_written: err[Fail] = sink.bytes(out, magic, model.MAGIC_LEN);
+    val err_magic_written: err[Fail] = sink.bytes(out, ?model.MAGIC_ARCH[0], model.MAGIC_LEN);
     if (sel err_magic_written.err) { ret err_magic_written; }
 
     var role: *Role = v.narrow;
@@ -574,19 +682,23 @@ fun emit_into(v: *Variant, sources: *Source, count: usize, s: *Scratch, lay: Lay
         }
     }
 
+    if (lay.ec != 0) {
+        val err_ec_written: err[Fail] = ec_member(s, lay, out);
+        if (sel err_ec_written.err) { ret err_ec_written; }
+    }
+
     var long_at: usize = 0;
     var i:       usize = 0;
     for (i < count) {
-        val src:   *Source = ?sources[i];
-        var size:  u64     = src.data.len::u64;
-        var named: usize   = 0;
-        if (fits(v, src.name)) {
-            name_field(?field[0], src.name, v.bsd);
+        val src:    *Source = ?sources[i];
+        val named:  usize   = inline_name(v, src.name);
+        val padded: u64     = aligned(v, src.data.len::u64);
+        val size:   u64     = named::u64 + padded;
+        if (named != 0) {
+            numbered_field(?field[0], "#1/", named::u64);
         }
-        or (v.bsd) {
-            numbered_field(?field[0], "#1/", src.name.len::u64);
-            named = src.name.len;
-            size  = size + named::u64;
+        or (fits(v, src.name)) {
+            name_field(?field[0], src.name, v.bsd);
         }
         or {
             val id: u32 = s.ids.data[long_at];
@@ -595,15 +707,23 @@ fun emit_into(v: *Variant, sources: *Source, count: usize, s: *Scratch, lay: Lay
         }
         val err_member_header_written: err[Fail] = header(out, ?field[0], "644", size, true);
         if (sel err_member_header_written.err) { ret err_member_header_written; }
-        if (!v.thin) {
-            val err_member_name_written: err[Fail] = sink.bytes(out, src.name.data, named);
+        if (named != 0) {
+            val err_member_name_written: err[Fail] = sink.bytes(out, src.name.data, src.name.len);
             if (sel err_member_name_written.err) { ret err_member_name_written; }
-            val err_member_data_written: err[Fail] = sink.bytes(out, src.data.data, src.data.len);
-            if (sel err_member_data_written.err) { ret err_member_data_written; }
-            if ((size & 1) == 1) {
-                val err_member_pad_written: err[Fail] = sink.u8(out, 10);
-                if (sel err_member_pad_written.err) { ret err_member_pad_written; }
-            }
+            val err_name_padded: err[Fail] = sink.zeros(out, named - src.name.len);
+            if (sel err_name_padded.err) { ret err_name_padded; }
+        }
+        val err_member_data_written: err[Fail] = sink.bytes(out, src.data.data, src.data.len);
+        if (sel err_member_data_written.err) { ret err_member_data_written; }
+        var fill: usize = src.data.len;
+        for (fill::u64 < padded) {
+            val err_fill_written: err[Fail] = sink.u8(out, 10);
+            if (sel err_fill_written.err) { ret err_fill_written; }
+            fill = fill + 1;
+        }
+        if ((size & 1) == 1) {
+            val err_member_pad_written: err[Fail] = sink.u8(out, 10);
+            if (sel err_member_pad_written.err) { ret err_member_pad_written; }
         }
         i = i + 1;
     }
@@ -633,7 +753,7 @@ fun table_body(v: *Variant, s: *Scratch, lay: Layout, nsyms: u64, out: *Sink) er
         i = i + 1;
     }
     if (v.bsd) {
-        val err_strings_size_written: err[Fail] = sink.uint(out, strx, w);
+        val err_strings_size_written: err[Fail] = sink.uint(out, aligned(v, strx), w);
         if (sel err_strings_size_written.err) { ret err_strings_size_written; }
     }
     i = 0;
@@ -644,6 +764,7 @@ fun table_body(v: *Variant, s: *Scratch, lay: Layout, nsyms: u64, out: *Sink) er
         if (sel err_terminator_written.err) { ret err_terminator_written; }
         i = i + 1;
     }
+    if (v.bsd) { ret sink.zeros(out, (aligned(v, strx) - strx)::usize); }
     ret err[Fail].ok{};
 }
 
@@ -691,6 +812,37 @@ fun second_member(s: *Scratch, count: usize, nsyms: u64, lay: Layout, out: *Sink
     }
     if ((lay.second_body & 1) == 1) { ret sink.u8(out, 0); }
     ret err[Fail].ok{};
+}
+
+# the EC symbol map: its symbols sorted by name, each with the 1 based number
+# of its member among the offsets of the second linker member
+fun ec_member(s: *Scratch, lay: Layout, out: *Sink) err[Fail] {
+    val syms: *Sym  = s.ec.data;
+    val n:    usize = vector.length[Sym](?s.ec);
+    sort.sort_by[Sym](syms, n, by_name);
+    var field: [16]u8;
+    text_field(?field[0], model.special_name(?model.ECSYMBOLS));
+    val size:               u64       = lay.ec - model.HEADER_LEN::u64;
+    val err_header_written: err[Fail] = header(out, ?field[0], "0", size, true);
+    if (sel err_header_written.err) { ret err_header_written; }
+    val start:             usize     = sink.len(out);
+    val err_count_written: err[Fail] = little(out, n::u64, 4);
+    if (sel err_count_written.err) { ret err_count_written; }
+    var i: usize = 0;
+    for (i < n) {
+        val err_member_index_written: err[Fail] = little(out, syms[i].member::u64 + 1, 2);
+        if (sel err_member_index_written.err) { ret err_member_index_written; }
+        i = i + 1;
+    }
+    i = 0;
+    for (i < n) {
+        val err_symbol_spelled: err[Fail] = spell(out, ?syms[i]);
+        if (sel err_symbol_spelled.err) { ret err_symbol_spelled; }
+        val err_terminator_written: err[Fail] = sink.u8(out, 0);
+        if (sel err_terminator_written.err) { ret err_terminator_written; }
+        i = i + 1;
+    }
+    ret sink.zeros(out, size::usize - (sink.len(out) - start));
 }
 
 # a little endian integer of `size` bytes
@@ -765,4 +917,113 @@ fun decimal(p: *u8, n: u64) {
         if (x == 0) { brk; }
     }
     memory.copy[u8](p, ?digits[i], 20 - i);
+}
+
+test ar__a_long_name_ends_as_its_variant_states {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+    val name:     str         = "a_long_member_name.obj";
+    var source:   Source      = Source{name: str_view(name), data: Bytes{data: name::*u8, len: 2}};
+    var variants: [2]*Variant = [2]*Variant{?WINDOWS_AR, ?GNU_AR};
+    var ends:     [2]str      = [2]str{"a_long_member_name.obj\0", "a_long_member_name.obj/\n"};
+    var lengths:  [2]usize    = [2]usize{23, 24};
+    var v:        usize       = 0;
+    for (v < 2) {
+        var res_built: res[Sink, Fail] = build(?a, variants[v], ?source, 1);
+        if (sel res_built.err) { ret 2; }
+        val bytes: *u8   = sink.data(?res_built.ok);
+        val len:   usize = sink.len(?res_built.ok);
+        var found: bool  = false;
+        var at:    usize = 0;
+        for (at + lengths[v] <= len && !found) {
+            var k: usize = 0;
+            for (k < lengths[v] && bytes[at + k] == ends[v][k]) {
+                k = k + 1;
+            }
+            found = k == lengths[v];
+            at    = at + 1;
+        }
+        val err_dropped: err[Fail] = sink.dnit(?res_built.ok);
+        if (!found) { ret 3; }
+        v = v + 1;
+    }
+}
+
+# whether every member of the archive in `bytes` starts its contents at a
+# multiple of 8
+#[testing]
+fun contents_aligned(bytes: *u8, len: usize) bool {
+    var at: usize = model.MAGIC_LEN;
+    for (at + model.HEADER_LEN <= len) {
+        var size: usize = 0;
+        var k:    usize = 48;
+        for (k < 58 && bytes[at + k] != ' ') {
+            size = size * 10 + (bytes[at + k] - '0')::usize;
+            k    = k + 1;
+        }
+        var named: usize = 0;
+        if (bytes[at] == '#') {
+            k = 3;
+            for (k < 16 && bytes[at + k] != ' ') {
+                named = named * 10 + (bytes[at + k] - '0')::usize;
+                k     = k + 1;
+            }
+        }
+        if ((at + model.HEADER_LEN + named) % 8 != 0) { ret false; }
+        at = at + model.HEADER_LEN + size + (size & 1);
+    }
+    ret at == len;
+}
+
+test ar__an_aligned_variant_starts_every_member_at_a_multiple_of_eight {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+
+    # names of each length modulo 8, short and long, and bodies of odd sizes
+    val text:    str       = "a_long_member_name.o";
+    var names:   [2]Bytes  = [2]Bytes{Bytes{data: text::*u8, len: 3}, Bytes{data: text::*u8, len: 20}};
+    var sources: [2]Source = [2]Source{
+        Source{name: names[0], data: Bytes{data: text::*u8, len: 5}, names: ?names[0], count: 1},
+        Source{name: names[1], data: Bytes{data: text::*u8, len: 13}, names: ?names[1], count: 1},
+    };
+    var res_built: res[Sink, Fail] = build(?a, ?BSD_AR, ?sources[0], 2);
+    if (sel res_built.err) { ret 2; }
+    val ok:          bool      = contents_aligned(sink.data(?res_built.ok), sink.len(?res_built.ok));
+    val err_dropped: err[Fail] = sink.dnit(?res_built.ok);
+    if (!ok) { ret 3; }
+}
+
+test ar__an_ec_symbol_map_reads_back_apart_from_the_symbol_table {
+    var a:    A.Allocator;
+    val made: err[A.Error] = page.make(?a);
+    if (sel made.err) { ret 1; }
+
+    val text:    str       = "native.obj#ec";
+    var names:   [2]Bytes  = [2]Bytes{Bytes{data: text::*u8, len: 6}, Bytes{data: ?(text::*u8)[10], len: 3}};
+    var sources: [2]Source = [2]Source{
+        Source{name: names[0], data: names[0], names: ?names[0], count: 1},
+        Source{name: names[0], data: names[0], names: ?names[1], count: 1, map: EC_MAP},
+    };
+    var res_built: res[Sink, Fail] = build(?a, ?WINDOWS_AR, ?sources[0], 2);
+    if (sel res_built.err) { ret 2; }
+    var in:       contract.Input      = contract.Input{file: "a.lib", data: sink.data(?res_built.ok), len: sink.len(?res_built.ok)};
+    val res_read: res[*Archive, Fail] = read.read(?a, ?in);
+    if (sel res_read.err) { ret 3; }
+    val arch: *Archive = res_read.ok;
+
+    # the symbol table and second linker member hold the one, the map the other
+    var found: usize = 0;
+    var i:     usize = 0;
+    for (i < vector.length[Member](?arch.members)) {
+        val m: *Member = ?arch.members.data[i];
+        if (m.role == ?model.ECSYMBOLS && m.entries == 1) {
+            val name: Bytes = model.bytes(arch, ?arch.entries.data[m.first].name);
+            if (name.len == 3 && model.same(name.data, names[1].data, 3)) { found = found + 1; }
+        }
+        if (m.role == ?model.LINKER2 && m.entries == 1) { found = found + 1; }
+        i = i + 1;
+    }
+    if (found != 2) { ret 4; }
 }
