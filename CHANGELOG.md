@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.2] - 2026-12-23
+
+### Changed
+
+- mink requires std `^11.1.0`. Its `Map` is faster with integer keys, and on macOS a wait for a child process no longer hangs now and then.
+
 ## [0.11.1] - 2026-12-22
 
 ### Changed
