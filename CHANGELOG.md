@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-12-25
+
+### Changed
+
+- mink requires std `^11.10.0`.
+
 ## [0.11.3] - 2026-12-24
 
 ### Changed
