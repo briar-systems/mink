@@ -37,7 +37,7 @@ Source: [`src/model/debug.mach`](../../../src/model/debug.mach)
 | [`Widths`](#widths) | `rec` | the widths in bits a step reads and gives |
 | [`Step`](#step) | `tag` | a step that recovers a variable's value from what its location holds, applied in order |
 | [`Where`](#where) | `tag` | where a value is |
-| [`Located`](#located) | `rec` | a location and the steps over what it holds, a run of the steps table |
+| [`Located`](#located) | `rec` | a location, the steps over what it holds and whether they give the variable or where it is |
 | [`Piece`](#piece) | `rec` | a piece of a variable of `bits` bits, the next above the pieces before it, and where it is, none for a piece that is nowhere |
 | [`Location`](#location) | `tag` | where a variable is over a range of code |
 | [`Position`](#position) | `rec` | a place in a source file |
@@ -336,12 +336,19 @@ where a value is
 
 ```mach
 pub rec Located {
-    where: Where;
-    steps: Run;
+    where:   Where;
+    steps:   Run;
+    address: bool;
 }
 ```
 
-a location and the steps over what it holds, a run of the steps table
+a location, the steps over what it holds and whether they give the variable or where it is
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `where` | `Where` | where what the steps start from is |
+| `steps` | `Run` | the steps over it, a run of the steps table |
+| `address` | `bool` | whether what the steps give is the address of the variable, which is in memory there, and not its value. where the location is a frame slot, the slot then holds a whole address the steps start from |
 
 ### Piece
 
