@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.5] - 2026-12-26
+
+### Added
+
+- `mink.model.debug.Located` has `address`, for a variable in memory at the address its steps give rather than one whose value they give. The address may be in a register, spilled whole to a frame slot or a constant. A location that leaves it out means what it did.
+
 ## [0.11.4] - 2026-12-25
 
 ### Changed
