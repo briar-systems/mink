@@ -66,7 +66,8 @@ AMD64 PAIR does, refers to nothing and holds the number as its addend.
 from_neutral builds the object of a neutral object for its machine, every
 record in the order the neutral object holds it, a section definition
 written for each symbol that names its section and for a COMDAT section that
-has none, and the signature symbol of a COMDAT section written right after
+has none, unless the SELECTION fact states it has none, and the signature
+symbol of a COMDAT section written right after
 its definition. the line and frame records are lowered first, lines to
 DWARF and frames to the destinations the object states, and the
 constant-time ranges to the mink note section, which is written after every
