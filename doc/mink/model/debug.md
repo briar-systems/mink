@@ -21,7 +21,7 @@ Source: [`src/model/debug.mach`](../../../src/model/debug.mach)
 | :--- | :--- | :--- |
 | [`Run`](#run) | `rec` | the items of a table a record names: where the first lies and how many there are |
 | [`Encoding`](#encoding) | `tag` | how a scalar's bits read |
-| [`Base`](#base) | `rec` | a scalar of `bits` bits, at least one |
+| [`Base`](#base) | `rec` | a scalar |
 | [`Member`](#member) | `rec` | a member of an aggregate |
 | [`Aggregate`](#aggregate) | `rec` | a structure or a union: its size in bytes and its members, a run of the members table, in source order |
 | [`Case`](#case) | `rec` | a case of a tagged union: the discriminant value that selects it and the member its payload is, none for a case with no payload |
@@ -86,10 +86,17 @@ how a scalar's bits read
 pub rec Base {
     encoding: Encoding;
     bits:     u32;
+    known_as: opt[Id[Name]];
 }
 ```
 
-a scalar of `bits` bits, at least one
+a scalar
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `encoding` | `Encoding` | how its bits read |
+| `bits` | `u32` | how many it has, at least one |
+| `known_as` | `opt[Id[Name]]` | the name debuggers know it by where that is not its source name, as a debugger tells a brain float from a half by name alone, none where it is |
 
 ### Member
 

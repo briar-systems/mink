@@ -60,7 +60,9 @@ of sections by its signature, and is written in each unit that names it
 elsewhere. every unit that names a type unit other than its own holds a
 declaration of it naming its signature, which is the hash of the type's key
 alone, so every object names it alike without describing it. a tagged union
-is a structure of its discriminant and a variant part of its cases.
+is a structure of its discriminant and a variant part of its cases. a scalar
+debuggers know by another name than the source's is a typedef of the source's
+name over a base type of theirs.
 
 every address is written in place, a datum of the address width relocated
 against the mark or symbol it names. a location or range list is named by
