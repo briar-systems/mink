@@ -9,6 +9,13 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.10] - 2026-12-28
+
+### Fixed
+
+- A Mach-O link that dropped a call frame record left every later record of an arm64 `__eh_frame` naming the wrong code, where the assembler writes the record's pointers as differences from a label of the table. An x86_64 table written as data was wrong in the same way (#906).
+- clang's arm64 Mach-O objects with an `__eh_frame`, as `-fasynchronous-unwind-tables` gives, were refused as "an unwind address lies outside its section" or as having no FDE (#906).
+
 ## [0.11.9] - 2026-12-28
 
 ### Added
