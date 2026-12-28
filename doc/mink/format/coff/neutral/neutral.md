@@ -99,6 +99,7 @@ Uses types from [`mink.bytes.strtab`](../../../bytes/strtab.md), [`mink.format.c
 | [`arch_of`](#arch_of) | the architecture a COFF machine code names |
 | [`to_neutral`](#to_neutral) | add what the object model holds to `o`, which holds nothing yet, its relocations read through the rows of `reg` |
 | [`disposition_named`](#disposition_named) | how garbage collection treats a section outside a group, as the conversion in reads it, which a producer of COFF objects states on its own sections |
+| [`disposition_led`](#disposition_led) | how garbage collection treats a section only its own section symbol leads under a COMDAT selection, as the conversion in reads it and a producer of COFF objects states on its own, beside the selection's fact |
 | [`stands_alone`](#stands_alone) | whether a section in no group of kind `k`, flags `f` and disposition `d` is written as a NODUPLICATES COMDAT where a symbol names it: one a link keeps only when something reaches it, which the conversion in would read as a root of no COMDAT |
 | [`holds_nul`](#holds_nul) | whether `v` holds a NUL byte |
 | [`long_name`](#long_name) | the header name of section `h` whose name lies in the string table at `at`, counted from the table's size word: `/` and decimal digits, or past what seven digits hold `//` and base 64 ones |
@@ -196,6 +197,24 @@ in reads it, which a producer of COFF objects states on its own sections
 | `k` | the section's kind |
 | `name` | its whole name, which says how debug information is treated |
 | **returns** | the disposition |
+
+### disposition_led
+
+```mach
+pub fun disposition_led(k: *mink.model.section.Kind, r: *mink.model.group.Rule) opt[*mink.model.section.Disposition]
+```
+
+how garbage collection treats a section only its own section symbol leads
+under a COMDAT selection, as the conversion in reads it and a producer of COFF
+objects states on its own, beside the selection's fact. an unwind section
+lives as a plain one does, by what its relocations and those into it name, and
+any other is kept when something reaches it, which no duplicates states
+
+| Parameter | |
+| :--- | :--- |
+| `k` | the section's kind |
+| `r` | the rule the selection asks for |
+| **returns** | the disposition, none for a section that needs a symbol of its own to lead it, as its rule picks among copies and nothing names them, and for the associative rule, which follows another section. both conversions refuse such a section, so a producer refuses it too |
 
 ### stands_alone
 
