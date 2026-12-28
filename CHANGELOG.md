@@ -9,6 +9,23 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.8] - 2026-12-28
+
+### Added
+
+- The COFF fact `FUNCTION` states a function definition record after a symbol, as gas writes one, and whether it starts a chain of its own (#896, #898).
+
+### Changed
+
+- `disposition_led` gives a debug section only its own section symbol leads the disposition `units`, so `.debug_frame$name` lives with the function it describes and goes with a dropped copy of it (#896).
+
+### Fixed
+
+- The COFF reader refused most objects a mingw GCC writes: those with a function definition record, with an auxiliary record after a static function, or with a `.debug_frame$name` section (#896).
+- The COFF reader refused a COMDAT section whose section definition was stripped, as Debian ships the mingw runtime. An unwind or debug section is read as one that asks for any copy, as GNU ld takes it, and written back without a definition. The fact `SELECTION` states that with the code zero. A section of another kind is still refused (#898).
+- A relocatable COFF output of several objects held one `@feat.00` symbol for each, which some readers refuse. It holds one, with the flags every input states (#894).
+- A link of an object with a large DWARF unit took time by the product of the unit's references to a table and the addresses in it. A 4.4 MB object linked alone went from 41.7 s to 0.2 s with a debug build (#899).
+
 ## [0.11.7] - 2026-12-28
 
 ### Added
