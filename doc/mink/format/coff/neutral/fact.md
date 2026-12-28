@@ -17,4 +17,5 @@ Source: [`src/format/coff/neutral/fact.mach`](../../../../../src/format/coff/neu
 | `NUMBER` | `u32` | `6` |  |
 | `LENGTH` | `u32` | `7` |  |
 | `SELECTION` | `u32` | `8` |  |
+| `FUNCTION` | `u32` | `9` |  |
 
