@@ -9,10 +9,11 @@ unit length, so a link can keep or drop each on its own. a unit describes
 code, and lives while any address it holds does, its own or one held for
 it by a table it names. a table serves the units that name it, such as a
 line table or a unit's lists, and lives while one of them does. an index
-looks units up, and lives while a unit it names does. a section is named
-alike in every format but for its prefix, a dot, or two underscores in a
-Mach-O segment's sections, whose name may lead with its segment's and a
-comma (DWARF 5, 7.2.2 and 7.4).
+looks units up, and lives while a unit it names does. the frame section of
+one function is a contribution whole, and lives while the function does. a
+section is named alike in every format but for its prefix, a dot, or two
+underscores in a Mach-O segment's sections, whose name may lead with its
+segment's and a comma (DWARF 5, 7.2.2 and 7.4).
 
 Source: [`src/model/dwarf.mach`](../../../src/model/dwarf.mach)
 
@@ -34,6 +35,7 @@ Source: [`src/model/dwarf.mach`](../../../src/model/dwarf.mach)
 | `UNIT` | `Role` | `1` | a compile, type or partial unit |
 | `TABLE` | `Role` | `2` | what units name by offset: a line table, a unit's lists, its addresses or its string offsets |
 | `INDEX` | `Role` | `3` | what looks units up: address ranges and name indexes |
+| `FRAME` | `Role` | `4` | the call frame records of one function, a whole section |
 
 ## Types
 
