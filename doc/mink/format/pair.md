@@ -112,6 +112,7 @@ pub rec Mapping {
     code:     str;
     data:     str;
     per_view: bool;
+    expected: bool;
     source:   str;
 }
 ```
@@ -124,7 +125,8 @@ code and where data start in a section, as a disassembler reads them
 | `code` | `str` | the stem of the symbol that marks code |
 | `data` | `str` | the name of the symbol that marks data |
 | `per_view` | `bool` | whether a code symbol may name the instruction set it marks after its stem |
-| `source` | `str` | the psABI that defines them |
+| `expected` | `bool` | whether an object of the pair is expected to carry them, so what writes one writes them. where it is not, some producers add them and a reader still tells them from labels, but nothing needs them |
+| `source` | `str` | what defines them, the psABI or the assembler that writes them |
 
 ### Side
 

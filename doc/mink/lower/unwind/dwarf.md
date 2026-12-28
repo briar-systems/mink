@@ -25,7 +25,7 @@ Source: [`src/lower/unwind/dwarf.mach`](../../../../src/lower/unwind/dwarf.mach)
 
 | Functions | |
 | :--- | :--- |
-| [`encode`](#encode) | encode the frames of `o` into `out` as the DWARF call frame table `row` states, for a target whose relocations `set` writes, its start marked with the data symbol of `mapping` when the row takes one and the pair has one |
+| [`encode`](#encode) | encode the frames of `o` into `out` as the DWARF call frame table `row` states, for a target whose relocations `set` writes, its start marked with the data symbol of `mapping` when the row takes one and the pair expects one |
 | [`procedure`](#procedure) | the section of the procedure frame `f` of `o` describes, refused as `encode` refuses a malformed frame, for an architecture whose frame registers are `u` |
 
 ---
@@ -73,7 +73,7 @@ pub fun encode(o: *Object, set: *Lookup, row: *DwarfFrame, chosen: opt[*Vector[u
 
 encode the frames of `o` into `out` as the DWARF call frame table `row`
 states, for a target whose relocations `set` writes, its start marked with
-the data symbol of `mapping` when the row takes one and the pair has one.
+the data symbol of `mapping` when the row takes one and the pair expects one.
 `chosen` holds one per frame that takes an FDE, every frame when none, as
 compact unwind leaves only the frames it cannot describe to the table. an
 object with no frame chosen adds nothing. a refusal adds nothing either,

@@ -22,7 +22,7 @@ Source: [`src/link/marks.mach`](../../../src/link/marks.mach)
 
 | Functions | |
 | :--- | :--- |
-| [`islands`](#islands) | the marks of every island `r` holds as `l` laid it out into `out`, in output order, the symbols of the object inputs of `inputs` that `resolved` does not take from a library naming the mapping in effect, none for a pair with no mapping symbols |
+| [`islands`](#islands) | the marks of every island `r` holds as `l` laid it out into `out`, in output order, the symbols of the object inputs of `inputs` that `resolved` does not take from a library naming the mapping in effect, none for a pair that expects no mapping symbols |
 
 ---
 
@@ -56,6 +56,6 @@ pub fun islands(a: *std.allocator.Allocator, inputs: *Inputs, resolved: *Resolve
 
 the marks of every island `r` holds as `l` laid it out into `out`, in output
 order, the symbols of the object inputs of `inputs` that `resolved` does not
-take from a library naming the mapping in effect, none for a pair with no
-mapping symbols
+take from a library naming the mapping in effect, none for a pair that
+expects no mapping symbols
 
