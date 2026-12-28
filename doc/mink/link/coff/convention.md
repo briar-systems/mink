@@ -84,6 +84,7 @@ Uses types from [`mink.catalog.merge`](../../catalog/merge.md), [`mink.link.dyna
 | `X64_FUNCTIONS` | `str` | `".x64pdat"` |  |
 | `LAYOUT` | `Rules` | `Rules{...}` | the default SectionAlignment and FileAlignment of the PE specification |
 | `UNMERGED` | `Unmerged` | `Unmerged{...}` |  |
+| `FEATURES` | `Features` | `Features{...}` |  |
 | `LEAVING` | `Leaving` | `Leaving{...}` |  |
 | `IMPORTS` | `str` | `".rdata"` | the section the import address tables and the import tables lie in: read-only data, as the loader unprotects the address tables itself while it binds, so nothing else in the running image may write one |
 | `SLOTS` | `Declarer` | `Declarer{...}` | the COFF slot tables the dynamic phase's entries reach |

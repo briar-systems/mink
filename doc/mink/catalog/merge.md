@@ -34,6 +34,7 @@ Source: [`src/catalog/merge.mach`](../../../src/catalog/merge.mach)
 | [`bottom`](#bottom) | whether `value` is the bottom of `o`, its lowest value |
 | [`highest`](#highest) | the value a highest rule over `o` keeps when the link holds `held` and an input states `next`, none when the two are refused |
 | [`ranked`](#ranked) | whether `o` ranks at least two values, each once |
+| [`flags`](#flags) | the flags a link keeps of the bits `held` and `next`, by the rule `m` |
 | [`written_set`](#written_set) | whether `s` is a set written as `p` writes one: members ascending by name, each once, each a mark of the policy and a name of at least one byte |
 | [`consistent_policy`](#consistent_policy) | whether a policy is consistent: its marks are distinct, none is zero or the separator, and each two marks meet once in each order, alike both ways |
 | [`merge_bytes`](#merge_bytes) | what the link carries by the rule `m` when it holds the bytes `held` and an input states the bytes `next` |
@@ -297,6 +298,21 @@ pub fun ranked(o: *Order) bool
 ```
 
 whether `o` ranks at least two values, each once
+
+### flags
+
+```mach
+pub fun flags(m: *Merge, held: u64, next: u64) opt[u64]
+```
+
+the flags a link keeps of the bits `held` and `next`, by the rule `m`
+
+| Parameter | |
+| :--- | :--- |
+| `m` | the rule |
+| `held` | the bits the link holds |
+| `next` | the bits an input states |
+| **returns** | the bits kept, none for a rule that does not merge flags |
 
 ### written_set
 

@@ -27,6 +27,8 @@ Uses types from [`mink.catalog.merge`](../catalog/merge.md), [`mink.link.templat
 | [`Interfacer`](#interfacer) | `def` | the bytes of the file a later link binds against an image through in its place, as a DLL's import library, in a sink in the format's own byte order, none for an image a later link has nothing in to bind against |
 | [`Writer`](#writer) | `rec` | kinds:      the output kinds it builds kind_count: how many compresses: whether it compresses debug sections offsets:    whether it places a section at a stated offset, as a flat image             does sizing:     what it makes of a stated size and fill headerless: whether it writes an executable without a section header table             when the link asks, as an ELF image locates its loaded bytes by             its program headers alone |
 | [`Unmerged`](#unmerged) | `rec` | the sections an object written from several inputs keeps apart, as CodeView's are: each section whose name starts with `alone` stays a section of its own, as a reader takes each such section whole, and the sections named `owned`, which the others index into, are held for one input at most, as an object holds one set of them |
+| [`Feature`](#feature) | `rec` | the features of a whole object that each object of a format states as the bits of one local absolute symbol's value, so an object written from several inputs holds one such symbol |
+| [`Features`](#features) | `rec` | the features a format's objects state by symbols, each name once |
 | [`Writers`](#writers) | `rec` | the writers a format's link names, each building the kinds its row lists, no two the same kind |
 
 | Functions | |
@@ -92,6 +94,7 @@ pub rec Image {
     registry:  *Registry;
     facts:     *mink.catalog.merge.Rules;
     apart:     opt[*Unmerged];
+    features:  Features;
     plan:      ptr;
 }
 ```
@@ -138,6 +141,7 @@ what a writer reads, every record borrowed from the link
 | `registry` | `*Registry` | the formats, which a writer of objects converts through |
 | `facts` | `*mink.catalog.merge.Rules` | how settle combined the output format's facts, so a writer of objects moves a local fact with what it names |
 | `apart` | `opt[*Unmerged]` | the sections a writer of objects keeps apart, none for a format with none |
+| `features` | `Features` | the features the output format's objects state by symbols |
 | `plan` | `ptr` | what the format's planner made of the link, nil for a format with none or before the layout |
 
 ### Entry
@@ -307,6 +311,35 @@ CodeView's are: each section whose name starts with `alone` stays a
 section of its own, as a reader takes each such section whole, and the
 sections named `owned`, which the others index into, are held for one
 input at most, as an object holds one set of them
+
+### Feature
+
+```mach
+pub rec Feature {
+    name:  str;
+    merge: *mink.catalog.merge.Merge;
+}
+```
+
+the features of a whole object that each object of a format states as the bits
+of one local absolute symbol's value, so an object written from several
+inputs holds one such symbol
+
+| Field | Type | |
+| :--- | :--- | :--- |
+| `name` | `str` | the symbol's name |
+| `merge` | `*mink.catalog.merge.Merge` | how the inputs' values combine, a rule that merges flags. an input without the symbol has none of them |
+
+### Features
+
+```mach
+pub rec Features {
+    rows:  *Feature;
+    count: usize;
+}
+```
+
+the features a format's objects state by symbols, each name once
 
 ### Writers
 

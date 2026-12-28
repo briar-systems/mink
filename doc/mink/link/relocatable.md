@@ -25,7 +25,9 @@ of each relocation that names it. each link name is one symbol: the
 definition resolution chose, with the visibility every input's agree on,
 or an undefined reference, weak only when every reference is, so a name
 the link would define itself stays undefined for the later link. common
-storage stays common, at the size and alignment resolution merged.
+storage stays common, at the size and alignment resolution merged. a local
+symbol whose value the format has state the features of its whole object is
+one symbol of the output too, holding what the inputs' values merge into.
 
 each relocation of a kept section is kept as a record against the output
 section and symbols. one whose target lies in a section the link left out
