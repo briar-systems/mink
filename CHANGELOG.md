@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.9] - 2026-12-28
+
+### Added
+
+- The AArch64 COFF pair names the mapping symbols gas writes, `$x` and `$d`, so a consumer can tell them from labels. `Mapping` has a new field, `expected`: whether an object of the pair is expected to carry them. It is false for COFF, as clang writes none for Windows. A consumer that writes mapping symbols wherever a pair has a `Mapping` must ask it first (#903).
+
 ## [0.11.8] - 2026-12-28
 
 ### Added
