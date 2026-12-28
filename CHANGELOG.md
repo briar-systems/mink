@@ -9,6 +9,19 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.7] - 2026-12-28
+
+### Added
+
+- `mink.format.coff.neutral.neutral` has `disposition_led`, how garbage collection treats a COFF section only its own section symbol leads. It is public with `rule_of` and `selection_of`, for a producer of COFF objects that states such a selection (#890).
+
+### Fixed
+
+- A COFF COMDAT section only its own section symbol leads, as mingw compilers write `.pdata$name` and `.xdata$name`, keeps its selection when an object is read and written again, stated by the fact `SELECTION`. It was written as a plain section, so a link of the result kept every copy (#890).
+- A link that does not collect, as every relocatable one, drops the unwind data only the records of discarded functions name, such as the `.xdata$name` of a dropped copy (#890).
+- A link that collects keeps the records of live functions in a COFF unwind section of a no duplicates selection with no symbol, which it dropped (#890).
+- The COFF writer refuses a selection without a symbol on a section the reader would refuse to read back (#890).
+
 ## [0.11.6] - 2026-12-28
 
 ### Added
