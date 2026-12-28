@@ -50,7 +50,7 @@ Uses types from [`mink.catalog.os`](../catalog/os.md).
 | [`Rewrite`](#rewrite) | `rec` | a form a relocation may be rewritten to, as relaxation, a thread-local model transition or a form choice rewrites it |
 | [`Write`](#write) | `tag` | how the writer takes a row for its kind |
 | [`Names`](#names) | `tag` | how a record of a row names its target |
-| [`Row`](#row) | `rec` | key:           the format's relocation key, as the pair composes it from the                record name:          the format's name for the key kind:          the neutral kind the row maps the key to fields:        the fields the value may be written to, static field_count:   how many value:         the computation giving the value range:         the values the field accepts addend:        where the addend lives bias:          how far the format's count of the addend lies from the                place, as a code that counts from past its field holds the                neutral addend less this |
+| [`Row`](#row) | `rec` | key:           the format's relocation key, as the pair composes it from the                record name:          the format's name for the key, or its kind's name for a row no                record states, whose key no file holds kind:          the neutral kind the row maps the key to fields:        the fields the value may be written to, static field_count:   how many value:         the computation giving the value range:         the values the field accepts addend:        where the addend lives bias:          how far the format's count of the addend lies from the                place, as a code that counts from past its field holds the                neutral addend less this |
 | [`Difference`](#difference) | `rec` | how a set writes a difference, the target's value less a second symbol's, as two records at one place, as a linker that moves code recomputes it |
 | [`Refusal`](#refusal) | `rec` | a neutral kind a pair has no form for, and why |
 | [`Set`](#set) | `rec` | the rows of one (format, architecture) pair |
@@ -536,7 +536,8 @@ pub rec Row {
 
 key:           the format's relocation key, as the pair composes it from the
                record
-name:          the format's name for the key
+name:          the format's name for the key, or its kind's name for a row no
+               record states, whose key no file holds
 kind:          the neutral kind the row maps the key to
 fields:        the fields the value may be written to, static
 field_count:   how many
