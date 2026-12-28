@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.6] - 2026-12-28
+
+### Added
+
+- `mink.model.debug.Base` has `known_as`, the name debuggers know a base type by where that is not the type's own (#878). The type is written as a typedef of its name over a base type of the known one, so gdb prints a `bf16` as `bf16` and reads its value as a `__bf16`. A base type that leaves it out is written as it was.
+
+### Fixed
+
+- The Mach-O writer uses the undefined symbol an object already has for the start of a section, where it added a second one of the same name each time an object was read and written again (briar-systems/masc#817).
+- The Mach-O relocation rows no record states are named as their kinds are, `secrel32`, `secrel64` and `pc64`, so a listing that states one by name reads back (briar-systems/masc#817).
+
 ## [0.11.5] - 2026-12-26
 
 ### Added
