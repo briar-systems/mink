@@ -112,8 +112,8 @@ delaying:    how the format's image loads a library on the first call into
 collects:    sections nothing reaches from the roots are left out. a link
              that does not collect keeps every section it places, all but
              what is always left out: a group copy resolution discarded, a
-             section depending on one and an unwind record of a function
-             in one
+             section depending on one, an unwind record of a function in one
+             and the unwind data only such records name
 superseding: what states the functions whose frame record another table
              supersedes, none for a format that states none
 leaving:     the sections the format's image leaves out beyond the excluded

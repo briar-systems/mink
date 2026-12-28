@@ -32,11 +32,14 @@ it after the definition names the signature and takes the section's size as
 its own, and an associative section's group follows the section its
 definition names, which it depends on. a COMDAT function table or unwind
 section with no symbol to name it, as mingw and zig write .pdata$ and
-.xdata$, is in no group: its definition and symbols name no copy, and the
-$suffix of a section name only orders sections in an image, so it ties the
-section to nothing. a NODUPLICATES section is no group:
-its selection names no copy, only that a link keeps it when something
-reaches it, and a second definition of a symbol in it clashes as any does.
+.xdata$, is in no group and keeps its selection in a fact: its definition
+and symbols name no copy, and the $suffix of a section name only orders
+sections in an image, so it ties the section to nothing. one such section
+may hold the records of several functions, as clang gives every COMDAT
+function whose own section has no $suffix a record in one .pdata$. a
+NODUPLICATES section is no group: its selection names no copy, only that a
+link keeps it when something reaches it, and a second definition of a
+symbol in it clashes as any does.
 garbage collection keeps a COMDAT section when referenced, an associative
 one with its leader, and every other section as a root, except unwind
 sections outside a group, whose liveness follows from what their
@@ -74,7 +77,8 @@ section definition other producers write for it, and the bridges to a
 that a link keeps only when something reaches it, where the conversion in
 would read it as a root, is a NODUPLICATES COMDAT named by the first symbol
 placed in it. one holding no symbol has nothing to name a COMDAT by and is a
-plain section, which the link keeps. a section definition states the
+plain section, which the link keeps, unless the SELECTION fact states a
+selection its section symbol alone leads. a section definition states the
 number of the section an associative section follows, and its own section's
 number otherwise unless the NUMBER fact names another. a section whose name
 the neutral object leaves empty takes its row's name, a long name goes to
@@ -84,10 +88,12 @@ IMAGE_SCN_LNK_NRELOC_OVFL states.
 
 Source: [`src/format/coff/neutral/neutral.mach`](../../../../../src/format/coff/neutral/neutral.mach)
 
-Uses types from [`mink.bytes.strtab`](../../../bytes/strtab.md), [`mink.format.coff.model.model`](../model/model.md), [`mink.model.section`](../../../model/section.md), [`mink.model.symbol`](../../../model/symbol.md).
+Uses types from [`mink.bytes.strtab`](../../../bytes/strtab.md), [`mink.format.coff.model.model`](../model/model.md), [`mink.model.group`](../../../model/group.md), [`mink.model.section`](../../../model/section.md), [`mink.model.symbol`](../../../model/symbol.md).
 
 | Functions | |
 | :--- | :--- |
+| [`rule_of`](#rule_of) | the group rule a COMDAT selection asks for |
+| [`selection_of`](#selection_of) | the COMDAT selection that asks for a group rule |
 | [`contents_of`](#contents_of) | the characteristics a section of key `k` and flags `f` states apart from its alignment: its key's row, or a row of its content for a key with none, its memory bits as its flags say, and a section the image drops removed when it is excluded and otherwise discardable unless its row drops it already |
 | [`align_field`](#align_field) | the ALIGN field of characteristics that state the alignment `align` |
 | [`arch_of`](#arch_of) | the architecture a COFF machine code names |
@@ -110,6 +116,32 @@ Uses types from [`mink.bytes.strtab`](../../../bytes/strtab.md), [`mink.format.c
 | `STRINGS` | `mink.bytes.strtab.Convention` | `strtab.Convention{...}` | how the string table holds a name: from its first byte, each ended by a NUL |
 
 ## Functions
+
+### rule_of
+
+```mach
+pub fun rule_of(selection: u8) opt[*mink.model.group.Rule]
+```
+
+the group rule a COMDAT selection asks for
+
+| Parameter | |
+| :--- | :--- |
+| `selection` | the selection's code, as a section definition states it |
+| **returns** | the rule, none for a code no rule is |
+
+### selection_of
+
+```mach
+pub fun selection_of(r: *mink.model.group.Rule) opt[u8]
+```
+
+the COMDAT selection that asks for a group rule
+
+| Parameter | |
+| :--- | :--- |
+| `r` | the rule |
+| **returns** | the selection's code, none for a rule COFF has no selection for |
 
 ### contents_of
 
