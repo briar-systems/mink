@@ -207,8 +207,11 @@ pub fun disposition_led(k: *mink.model.section.Kind, r: *mink.model.group.Rule) 
 how garbage collection treats a section only its own section symbol leads
 under a COMDAT selection, as the conversion in reads it and a producer of COFF
 objects states on its own, beside the selection's fact. an unwind section
-lives as a plain one does, by what its relocations and those into it name, and
-any other is kept when something reaches it, which no duplicates states
+lives as a plain one does, by what its relocations and those into it name.
+debug information, as the frame section gas gives each link-once function, is
+cut into contributions that live with the code they describe, so that of a
+dropped copy goes with it. any other is kept when something reaches it, which
+no duplicates states
 
 | Parameter | |
 | :--- | :--- |
