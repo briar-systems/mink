@@ -216,8 +216,9 @@ what tells the facts of one key apart
 ```mach
 pub tag Names: u8 {
     header;
-    section:    u8;
-    place:      u8;
+    section: u8;
+    place:   u8;
+    places;
     symbol:     u8;
     relocation: u8;
 }
@@ -232,6 +233,7 @@ count, and the bits below it are the fact's own
 | `header` |  | nothing, as it describes its input's own header |
 | `section` | `u8` | a section of its object |
 | `place` | `u8` | a place in a section of its object, the bits below the index its offset |
+| `places` |  | the places of its object its data lists, a section's index and an offset in it each, as two little endian words. its value names nothing |
 | `symbol` | `u8` | a symbol of its object |
 | `relocation` | `u8` | a relocation of its object |
 
