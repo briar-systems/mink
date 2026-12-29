@@ -56,7 +56,7 @@ Uses types from [`mink.model.section`](../../../model/section.md).
 | [`name_of`](#name_of) | the section name a section of key `k` that states none is written with |
 | [`segment_of`](#segment_of) | the segment a section whose name spells none is written in: the one the layout class its flags and its kind's roles place it in loads in |
 | [`split`](#split-1) | split a name at its first SEGMENT_JOIN into its segment and section parts |
-| [`segment_flags`](#segment_flags) | the flags the segment named `segment` maps with, none for a segment the layout does not place sections in |
+| [`segment_flags`](#segment_flags) | the flags the segment named `segment` maps with: its row's, or readable and writable for one an object names of its own, as ld64 maps it |
 | [`kind_of`](#kind_of) | the key a section named `name` takes by the convention: the row of its section name, two rows of one name told apart by the segment's flags |
 | [`kind_for`](#kind_for) | the key of a section named `name` whose type word is `type` and whose neutral flags are `flags`, as the reader classifies a header: a section no image loads, which Mach-O marks debugging, is unloaded whatever its name or type, then the type's own kind when it names one, zero fill thread-local under the TLS flag, then the name's row, then the flags |
 | [`classify`](#classify) | `kind_for` over the type row the reader found: a literal type gives its merged kind and the element size it states, the literal pointers type `pointer`, the file's address width |
@@ -246,8 +246,8 @@ split a name at its first SEGMENT_JOIN into its segment and section parts
 pub fun segment_flags(segment: Bytes) opt[mink.model.section.Flags]
 ```
 
-the flags the segment named `segment` maps with, none for a segment the
-layout does not place sections in
+the flags the segment named `segment` maps with: its row's, or readable and
+writable for one an object names of its own, as ld64 maps it. none for no name
 
 ### kind_of
 
@@ -258,7 +258,6 @@ pub fun kind_of(name: Bytes) opt[mink.model.section.Key]
 the key a section named `name` takes by the convention: the row of its
 section name, two rows of one name told apart by the segment's flags. none
 for a section name no row spells, or for two rows and a name with no segment
-or a segment the layout does not place
 
 ### kind_for
 

@@ -215,6 +215,12 @@ no access, and PE/COFF as discardable sections after the image's data, a name
 longer than eight bytes held in the string table. A PE image leaves CodeView
 sections out, as a program database holds them.
 
+A Mach-O section in a segment that is none of Apple's `__TEXT`, `__DATA` and
+`__DATA_CONST`, as clang's coverage records lie in `__LLVM_COV`, keeps it. The
+image maps each such segment readable and writable after `__DATA`, or readable
+and executable where it holds code, and refuses one that holds code and written
+data.
+
 `--compress-debug-sections none|zlib|zstd` compresses the non-alloc debug
 sections of the image.
 

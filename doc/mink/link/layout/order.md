@@ -67,6 +67,7 @@ name where it is no member, as the rules' by_file asks
 pub rec Rank {
     image:  u8;
     apart:  u8;
+    own:    u32;
     empty:  u8;
     rank:   u32;
     stated: u8;
@@ -82,6 +83,7 @@ an output section in image order
 | :--- | :--- | :--- |
 | `image` | `u8` | 0 for a section a format's segment loads, 1 for a table's own segment, 2 for a section no segment loads |
 | `apart` | `u8` | 1 for a section of a segment that takes no memory of the running image, which is laid after every section that does, so a segment the image runs with is never cut in two by one it does not |
+| `own` | `u32` | the name of the segment an object gave the section of its own plus one, zero for a section of a segment of the format's, which is laid before it |
 | `empty` | `u8` | 1 for a loaded section with no file bytes and no thread-local template, which is laid after every section with bytes so no file stores its zeros |
 | `rank` | `u32` | its class's rank |
 | `stated` | `u8` | 0 where a constraint states its order, which lays it first |
