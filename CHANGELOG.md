@@ -9,6 +9,17 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.11.11] - 2026-12-29
+
+### Added
+
+- A Mach-O section in a segment of the object's own naming gets a segment of that name in the image, so an object of clang's `-fcoverage-mapping` links. It was refused. A segment that holds both code and written data is refused, where `ld64.lld` links it (#911).
+
+### Fixed
+
+- The first call of a function imported from a delay loaded DLL on x64 Windows lost what the caller passed in `r10`, `r11`, `xmm4`, `xmm5` and the upper parts of the vector registers, and overwrote 32 bytes of the caller's frame when the caller reserved no home slots. Mach's own convention passes values there, and `__vectorcall` passes 32 byte vectors (#913).
+- A Mach-O symbol marked as an alternate entry starts no atom, so dead stripping and folding keep the code behind it with the function it is part of. Such a section was kept whole (#909).
+
 ## [0.11.10] - 2026-12-28
 
 ### Fixed

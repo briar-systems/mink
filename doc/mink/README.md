@@ -1,6 +1,6 @@
 # mink
 
-Version 0.11.10.
+Version 0.11.11.
 
 | Artifact | Kind | Entry |
 | :--- | :--- | :--- |
