@@ -9,6 +9,22 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-29
+
+### Added
+
+- A Mach-O linker optimization hint is a fact of its own, `LINKER_HINT`, that names each instruction by its section and offset. A relocatable link keeps the hints and moves them with their sections. It dropped them (#917).
+- `section.SUPPORT` marks a section whose atoms a dead stripping link keeps while something they refer to is kept (#916).
+
+### Removed
+
+- `LINKER_HINTS`, the hints of an object as one run of bytes. Read or state each as a `LINKER_HINT` (#917).
+
+### Fixed
+
+- `--gc-sections` dropped the atoms of a Mach-O section marked `live_support` although what they refer to was kept (#916).
+- A linker optimization hint that is cut short, names an address in no section or is followed by stray bytes is refused (#917).
+
 ## [0.11.11] - 2026-12-29
 
 ### Added
