@@ -23,7 +23,9 @@ as nothing can reach one: its relocations into dropped code are left dead. a
 link that does not collect also roots every atom that lives through nothing
 else, so only a group copy resolution discarded and what lives through one
 are left out. marking walks relocations from live atoms, except those of
-debug information, which only describes code. an image that keeps no unwind
+debug information, which only describes code. an atom of a section that
+supports what it names is marked once something it refers to is live, and
+marking goes on from it. an image that keeps no unwind
 records leaves out every section whose kind unwinds, whatever reaches it. a
 bridge keeps its thunk as its role says: an entry thunk lives once the
 section of the function it enters does, and an exit thunk lives once the

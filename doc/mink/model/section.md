@@ -57,6 +57,7 @@ Source: [`src/model/section.mach`](../../../src/model/section.mach)
 | `STRINGS` | `Flags` | `0x20` | entries are NUL-terminated strings |
 | `TLS` | `Flags` | `0x40` | thread-local storage |
 | `EXCLUDE` | `Flags` | `0x80` | left out of a final link's image whatever reaches it, and kept with this flag by a relocatable one |
+| `SUPPORT` | `Flags` | `0x100` | an atom of it is kept by garbage collection while something it refers to is, whether or not anything refers to the atom |
 | `BITS` | `Roles` | `0x1` | carries bytes in the file, rather than only a zero-fill size |
 | `RELRO` | `Roles` | `0x2` | read only once relocations are applied at load |
 | `UNWIND` | `Roles` | `0x4` | call frame or unwind tables |
