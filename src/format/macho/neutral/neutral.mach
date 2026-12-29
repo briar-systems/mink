@@ -317,6 +317,7 @@ fun order_atoms(a: *Atom, b: *Atom) i64 {
 # stand_ins:   per section, the symbol standing for the section plus one,
 #              or zero
 # dic:         the data in code command, when the file has one
+# loh:         the linker optimization hint command, when the file has one
 # map:         per ordinal, the neutral section plus one, or zero for the
 #              mink note section and the address significance table
 # marked:      the relocations of the mink note section, read apart
@@ -340,6 +341,7 @@ rec Conv {
     atoms:       Vector[Atom];
     stand_ins:   Vector[u32];
     dic:         opt[Id[Command]];
+    loh:         opt[Id[Command]];
     map:         Vector[u32];
     marked:      Table[object.Reloc];
     noted:       Vector[Contents];
@@ -573,7 +575,10 @@ fun command_in(c: *Conv, id: Id[Command], cm: *Command, segments: *usize) err[Fa
             ret err[Fail].ok{};
         }
         if (cm.cmd::u64 != tables.LC_LINKER_OPTIMIZATION_HINT.value) { ret err[Fail].err{fail.unsupported("this link-edit data command has no neutral form")}; }
-        ret hints_in(c, id);
+        val seen: bool = sel c.loh.some;
+        if (seen) { ret err[Fail].err{fail.unsupported("more than one linker optimization hint command")}; }
+        c.loh = opt[Id[Command]].some{id};
+        ret err[Fail].ok{};
     }
     ret err[Fail].err{fail.unsupported("this load command has no neutral form")};
 }
@@ -717,20 +722,92 @@ fun directive_in(c: *Conv, k: *directive.Kind, p: *u8, n: usize) err[Fail] {
     ret err[Fail].ok{};
 }
 
-# the linker optimization hints, kept as their bytes
-fun hints_in(c: *Conv, id: Id[Command]) err[Fail] {
+# the linker optimization hints, each a fact of the places it names, stated by
+# their addresses in the object. they are read once the sections are, as a
+# place needs its section's index. a kind of zero ends them, and zeros follow
+fun hints_in(c: *Conv) err[Fail] {
+    if (!sel c.loh.some) { ret err[Fail].ok{}; }
     var i: usize = 0;
     for (i < table.count[model.Blob](?c.m.blobs)) {
         val b: *model.Blob = model.blob_at(c.m, table.nth[model.Blob](i));
         i = i + 1;
-        if (b.command.index != id.index || !sel b.part.data) { cnt; }
-        if (!sel b.data.raw)                                 { ret err[Fail].err{fail.internal("the hints blob holds decoded data")}; }
-        val bytes:    Bytes               = model.bytes(c.m, ?b.data.raw.bytes);
-        val res_held: res[Contents, Fail] = own_bytes(c.o, bytes.data, bytes.len);
-        if (sel res_held.err) { ret err[Fail].err{res_held.err}; }
-        ret add_fact(c.o, fact.LINKER_HINTS, 0, res_held.ok);
+        if (b.command.index != c.loh.some.index || !sel b.part.data) { cnt; }
+        if (!sel b.data.raw)                                         { ret err[Fail].err{fail.internal("the hints blob holds decoded data")}; }
+        val held:  Bytes  = model.bytes(c.m, ?b.data.raw.bytes);
+        var r:     Reader = reader.make(nil, held.data, held.len, c.m.shape.order);
+        var ended: bool   = false;
+        var k:     u64    = 0;
+        for (!ended && reader.remaining(?r) != 0) {
+            val res_hint: res[bool, Fail] = hint_in(c, ?r);
+            if (sel res_hint.err) { ret err[Fail].err{fail.in_indexed(res_hint.err, "linker optimization hint", k)}; }
+            ended = !res_hint.ok;
+            k     = k + 1;
+        }
+        for (reader.remaining(?r) != 0) {
+            val res_after: res[u8, Fail] = reader.u8(?r);
+            if (sel res_after.err) { ret err[Fail].err{res_after.err}; }
+            if (res_after.ok != 0) { ret err[Fail].err{fail.valued(fail.malformed("bytes follow the zero that ends the linker optimization hints"), res_after.ok::i128)}; }
+        }
+        ret err[Fail].ok{};
     }
     ret err[Fail].ok{};
+}
+
+# the fact of the hint at `r`: its kind, how many instructions it names and the
+# address of each, false for the zero that ends the hints
+fun hint_in(c: *Conv, r: *Reader) res[bool, Fail] {
+    val res_kind: res[u64, Fail] = reader.uleb(r);
+    if (sel res_kind.err) { ret res[bool, Fail].err{res_kind.err}; }
+    if (res_kind.ok == 0) { ret res[bool, Fail].ok{false}; }
+    val res_count: res[u64, Fail] = reader.uleb(r);
+    if (sel res_count.err) { ret res[bool, Fail].err{res_count.err}; }
+
+    var places:    Sink      = sink.init(c.m.a, reader.LITTLE);
+    val err_named: err[Fail] = hint_places(c, r, res_count.ok, ?places);
+    var res_data:  res[Contents, Fail];
+    if (sel err_named.err) { res_data = res[Contents, Fail].err{err_named.err}; }
+    or                     { res_data = own_bytes(c.o, sink.data(?places), sink.len(?places)); }
+    val err_dropped: err[Fail] = sink.dnit(?places);
+    if (sel res_data.err)    { ret res[bool, Fail].err{res_data.err}; }
+    if (sel err_dropped.err) { ret res[bool, Fail].err{err_dropped.err}; }
+
+    val err_added: err[Fail] = add_fact(c.o, fact.LINKER_HINT, res_kind.ok, res_data.ok);
+    if (sel err_added.err) { ret res[bool, Fail].err{err_added.err}; }
+    ret res[bool, Fail].ok{true};
+}
+
+# the places of the `n` addresses at `r` written to `out`
+fun hint_places(c: *Conv, r: *Reader, n: u64, out: *Sink) err[Fail] {
+    var i: u64 = 0;
+    for (i < n) {
+        val res_address: res[u64, Fail] = reader.uleb(r);
+        if (sel res_address.err) { ret err[Fail].err{res_address.err}; }
+        val res_place: res[opt[Place], Fail] = place_in(c, res_address.ok);
+        if (sel res_place.err)     { ret err[Fail].err{res_place.err}; }
+        if (sel res_place.ok.none) { ret err[Fail].err{fail.valued(fail.unsupported("a linker optimization hint names an address in no section of the file"), res_address.ok::i128)}; }
+        val err_section: err[Fail] = sink.u32(out, res_place.ok.some.section.index);
+        if (sel err_section.err) { ret err_section; }
+        val err_offset: err[Fail] = sink.u32(out, res_place.ok.some.offset::u32);
+        if (sel err_offset.err) { ret err_offset; }
+        i = i + 1;
+    }
+    ret err[Fail].ok{};
+}
+
+# the place in the neutral object of the address `at` of the file, none where
+# no section of bytes holds it
+fun place_in(c: *Conv, at: u64) res[opt[Place], Fail] {
+    var n: usize = 0;
+    for (n < vector.length[SectionRef](?c.ords.refs)) {
+        val s: *model.Section = section_at(c, n);
+        n = n + 1;
+        if (s == nil || write.zerofill(s))          { cnt; }
+        if (at < s.addr || at >= s.addr + s.length) { cnt; }
+        val res_sec: res[u32, Fail] = neutral_section(c, n - 1);
+        if (sel res_sec.err) { ret res[opt[Place], Fail].err{res_sec.err}; }
+        ret res[opt[Place], Fail].ok{opt[Place].some{Place{section: Id[object.Section]{index: res_sec.ok}, offset: at - s.addr}}};
+    }
+    ret res[opt[Place], Fail].ok{opt[Place].none{}};
 }
 
 # the data in code entries, each a fact on the section its address falls in,
@@ -761,24 +838,18 @@ fun data_in_code_in(c: *Conv) err[Fail] {
 # the fact of one data in code entry on the section of bytes its offset falls
 # in, refused for an offset in no such section
 fun data_in_code_entry(c: *Conv, e: *DataInCode) err[Fail] {
-    var n: usize = 0;
-    for (n < vector.length[SectionRef](?c.ords.refs)) {
-        val s: *model.Section = section_at(c, n);
-        n = n + 1;
-        if (s == nil || write.zerofill(s))                                { cnt; }
-        if (e.offset::u64 < s.addr || e.offset::u64 >= s.addr + s.length) { cnt; }
-        var halves: [4]u8;
-        halves[0] = (e.length & 0xff)::u8;
-        halves[1] = (e.length >> 8)::u8;
-        halves[2] = (e.kind & 0xff)::u8;
-        halves[3] = (e.kind >> 8)::u8;
-        val res_data: res[Contents, Fail] = own_bytes(c.o, ?halves[0], 4);
-        if (sel res_data.err) { ret err[Fail].err{res_data.err}; }
-        val res_sec: res[u32, Fail] = neutral_section(c, n - 1);
-        if (sel res_sec.err) { ret err[Fail].err{res_sec.err}; }
-        ret add_fact(c.o, fact.DATA_IN_CODE, (res_sec.ok::u64 << 32) | (e.offset::u64 - s.addr), res_data.ok);
-    }
-    ret err[Fail].err{fail.unsupported("a data in code entry lies in no section of the file")};
+    val res_place: res[opt[Place], Fail] = place_in(c, e.offset::u64);
+    if (sel res_place.err)     { ret err[Fail].err{res_place.err}; }
+    if (sel res_place.ok.none) { ret err[Fail].err{fail.unsupported("a data in code entry lies in no section of the file")}; }
+    var halves: [4]u8;
+    halves[0] = (e.length & 0xff)::u8;
+    halves[1] = (e.length >> 8)::u8;
+    halves[2] = (e.kind & 0xff)::u8;
+    halves[3] = (e.kind >> 8)::u8;
+    val res_data: res[Contents, Fail] = own_bytes(c.o, ?halves[0], 4);
+    if (sel res_data.err) { ret err[Fail].err{res_data.err}; }
+    val p: Place = res_place.ok.some;
+    ret add_fact(c.o, fact.DATA_IN_CODE, (p.section.index::u64 << 32) | p.offset, res_data.ok);
 }
 
 # the file's section at ordinal position `n`, nil when the model cannot reach
@@ -2179,6 +2250,8 @@ fun convert(c: *Conv) err[Fail] {
     if (sel err_descriptors_in.err) { ret err_descriptors_in; }
     val err_data_in_code_in: err[Fail] = data_in_code_in(c);
     if (sel err_data_in_code_in.err) { ret err_data_in_code_in; }
+    val err_hints_in: err[Fail] = hints_in(c);
+    if (sel err_hints_in.err) { ret err_hints_in; }
     val err_symbols_in: err[Fail] = symbols_in(c);
     if (sel err_symbols_in.err) { ret err_symbols_in; }
     val err_relocs_in: err[Fail] = relocs_in(c);
@@ -2308,7 +2381,7 @@ rec Out {
 # min_cmd:  the LC_VERSION_MIN command the target is written as, zero for
 #           LC_BUILD_VERSION
 # tools:    the build tools the facts state
-# hints:    the linker optimization hints the facts state
+# hints:    the facts that state a linker optimization hint each, in order
 # dices:    the data in code entries the facts state, each on its section
 # starts:   per neutral section, the symbol table index plus one of the start
 #           of the output section it lands in, which a section offset into it
@@ -2344,7 +2417,7 @@ rec Build {
     segment:  opt[*Fact];
     min_cmd:  u32;
     tools:    Vector[model.Tool];
-    hints:    opt[*Fact];
+    hints:    Vector[*Fact];
     dices:    Vector[Dice];
     starts:   Vector[u32];
     locals:   u32;
@@ -2359,6 +2432,9 @@ rec Build {
     dic_cmd:  Id[Command];
     strings:  Held;
 }
+
+# the bytes of a place in the data of a fact that lists places
+val PLACE_SIZE: usize = 8;
 
 # one data in code entry before its section has a file offset
 rec Dice {
@@ -3056,9 +3132,10 @@ fun fact_out(b: *Build, f: *Fact) err[Fail] {
         b.min_cmd = v::u32;
         ret err[Fail].ok{};
     }
-    if (f.key == fact.LINKER_HINTS) {
-        b.hints = opt[*Fact].some{f};
-        ret err[Fail].ok{};
+    if (f.key == fact.LINKER_HINT) {
+        if (v == 0)                                           { ret err[Fail].err{fail.malformed("a linker optimization hint is of kind zero, which ends the hints")}; }
+        if (object.bytes(b.o, ?f.data).len % PLACE_SIZE != 0) { ret err[Fail].err{fail.malformed("a linker optimization hint holds part of a place")}; }
+        ret vectors.push[*Fact](?b.hints, f);
     }
     if (f.key == fact.LOCAL_RECORD) {
         if (v >= vector.length[bool](?b.local)::u64) { ret err[Fail].err{fail.malformed("a local record fact names a relocation the object does not have")}; }
@@ -3576,8 +3653,8 @@ fun commands_size(b: *Build) u64 {
         if (b.min_cmd != 0) { n = n + 16; }
         or                  { n = n + 24 + 8 * vector.length[model.Tool](?b.tools)::u64; }
     }
-    if (sel b.hints.some)                   { n = n + 16; }
-    if (vector.length[Dice](?b.dices) != 0) { n = n + 16; }
+    if (vector.length[*Fact](?b.hints) != 0) { n = n + 16; }
+    if (vector.length[Dice](?b.dices) != 0)  { n = n + 16; }
     var i: usize = 0;
     for (i < table.count[Directive](?b.o.directives)) {
         val d: *Directive = table.at[Directive](?b.o.directives, table.nth[Directive](i));
@@ -3645,7 +3722,7 @@ fun commands_out(b: *Build) err[Fail] {
     b.seg_cmd = res_push_command.ok;
     val err_target_out: err[Fail] = target_out(b);
     if (sel err_target_out.err) { ret err_target_out; }
-    if (sel b.hints.some) {
+    if (vector.length[*Fact](?b.hints) != 0) {
         val res_push_command: res[Id[Command], Fail] = push_command(b, ?tables.LC_LINKER_OPTIMIZATION_HINT, 16, Load.linkedit{model.Linkedit{}}, no_rest());
         if (sel res_push_command.err) { ret err[Fail].err{res_push_command.err}; }
         b.hint_cmd = res_push_command.ok;
@@ -3824,6 +3901,51 @@ fun push_blob(b: *Build, cmd: Id[Command], part: model.Part, data: model.Data) e
     ret push_extent(b, Extent.blob{res_blobs_pushed.ok});
 }
 
+# the linker optimization hints in order, each its kind, how many instructions
+# it names and their addresses in the object, with zeros to a pointer boundary
+# ---
+# ret: the bytes they take
+fun hints_out(b: *Build) res[u64, Fail] {
+    var out:      Sink            = sink.init(b.a, b.order);
+    val err_put:  err[Fail]       = hints_put(b, ?out);
+    val n:        u64             = sink.len(?out)::u64;
+    var res_held: res[Held, Fail] = res[Held, Fail].err{fail.internal("no hints were written")};
+    if (sel err_put.err) { res_held = res[Held, Fail].err{err_put.err}; }
+    or                   { res_held = model.own(?b.m, sink.data(?out), sink.len(?out)); }
+    val err_dropped: err[Fail] = sink.dnit(?out);
+    if (sel res_held.err)    { ret res[u64, Fail].err{res_held.err}; }
+    if (sel err_dropped.err) { ret res[u64, Fail].err{err_dropped.err}; }
+    val err_push_blob: err[Fail] = push_blob(b, b.hint_cmd, model.Part.data{}, model.Data.raw{Raw{bytes: res_held.ok, why: Why.opaque{}}});
+    if (sel err_push_blob.err) { ret res[u64, Fail].err{err_push_blob.err}; }
+    ret res[u64, Fail].ok{n};
+}
+
+# the bytes of the hints written to `s`
+fun hints_put(b: *Build, s: *Sink) err[Fail] {
+    var i: usize = 0;
+    for (i < vector.length[*Fact](?b.hints)) {
+        val f: *Fact = b.hints.data[i];
+        val d: Bytes = object.bytes(b.o, ?f.data);
+        i = i + 1;
+        val err_kind: err[Fail] = sink.uleb(s, f.value);
+        if (sel err_kind.err) { ret err_kind; }
+        val err_count: err[Fail] = sink.uleb(s, (d.len / PLACE_SIZE)::u64);
+        if (sel err_count.err) { ret err_count; }
+        var at: usize = 0;
+        for (at < d.len) {
+            val section: u32 = get_word(?d.data[at]);
+            val offset:  u64 = get_word(?d.data[at + 4])::u64;
+            at = at + PLACE_SIZE;
+            if (section::usize >= b.nsec)                                             { ret err[Fail].err{fail.malformed("fact names a section the object does not have")}; }
+            if (b.outs.data[section].zerofill || offset >= b.outs.data[section].size) { ret err[Fail].err{fail.malformed("a linker optimization hint names a place outside its section's bytes")}; }
+            val err_address: err[Fail] = sink.uleb(s, b.outs.data[section].addr + offset);
+            if (sel err_address.err) { ret err_address; }
+        }
+    }
+    val pad: usize = (0 - sink.len(s)) & (b.cls.addr::usize - 1);
+    ret sink.zeros(s, pad);
+}
+
 # the data in code entries at their addresses in the object, in ascending
 # order as the loader and the tools expect them
 fun data_in_code_out(b: *Build) err[Fail] {
@@ -3902,13 +4024,10 @@ fun extents_out(b: *Build) err[Fail] {
         val err_push_extent: err[Fail] = push_extent(b, Extent.relocs{SectionRef{command: b.seg_cmd, index: (n - 1)::u32}});
         if (sel err_push_extent.err) { ret err_push_extent; }
     }
-    if (sel b.hints.some) {
-        val d:        Bytes           = object.bytes(b.o, ?b.hints.some.data);
-        val res_held: res[Held, Fail] = model.own(?b.m, d.data, d.len);
-        if (sel res_held.err) { ret err[Fail].err{res_held.err}; }
-        val err_push_blob: err[Fail] = push_blob(b, b.hint_cmd, model.Part.data{}, model.Data.raw{Raw{bytes: res_held.ok, why: Why.opaque{}}});
-        if (sel err_push_blob.err) { ret err_push_blob; }
-        cursor = cursor + d.len::u64;
+    if (vector.length[*Fact](?b.hints) != 0) {
+        val res_hints: res[u64, Fail] = hints_out(b);
+        if (sel res_hints.err) { ret err[Fail].err{res_hints.err}; }
+        cursor = cursor + res_hints.ok;
     }
     if (vector.length[Dice](?b.dices) != 0) {
         val err_dice_aligned: err[Fail] = aligned_out(b, ?cursor);
@@ -4061,6 +4180,7 @@ fun build_dnit(b: *Build) err[Fail] {
     err_first = fail.kept(err_first, vectors.dnit[bool](?b.exported));
     err_first = fail.kept(err_first, vectors.dnit[u32](?b.types));
     err_first = fail.kept(err_first, vectors.dnit[u32](?b.attrs));
+    err_first = fail.kept(err_first, vectors.dnit[*Fact](?b.hints));
     err_first = fail.kept(err_first, vectors.dnit[Dice](?b.dices));
     err_first = fail.kept(err_first, vectors.dnit[u32](?b.starts));
     err_first = fail.kept(err_first, vectors.dnit[u32](?b.reserved));
@@ -4093,6 +4213,7 @@ pub fun from_neutral(a: *A.Allocator, rows: *Registry, o: *Object, t: *target_mo
         reserved: vector.init[u32](a),
         local:    vector.init[bool](a),
         tools:    vector.init[model.Tool](a),
+        hints:    vector.init[*Fact](a),
         dices:    vector.init[Dice](a),
         starts:   vector.init[u32](a),
     };
