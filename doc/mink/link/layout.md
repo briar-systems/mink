@@ -388,6 +388,7 @@ range, and a byte in it lands where the range was
 ```mach
 pub rec Segment {
     load:        opt[*Load];
+    own:         opt[Id[Name]];
     flags:       mink.model.section.Flags;
     address:     u64;
     loads:       u64;
@@ -402,7 +403,8 @@ a load segment
 
 | Field | Type | |
 | :--- | :--- | :--- |
-| `load` | `opt[*Load]` | the format's segment it is, none for a segment a table takes for itself |
+| `load` | `opt[*Load]` | the format's segment it is, none for a segment a table takes for itself and for one an object names of its own |
+| `own` | `opt[Id[Name]]` | the name of a segment an object names of its own, none for any other |
 | `flags` | `mink.model.section.Flags` | the flags it maps with |
 | `address` | `u64` | where it runs |
 | `loads` | `u64` | where its bytes are loaded, its address unless its sections load in another region |

@@ -25,6 +25,7 @@ Uses types from [`mink.model.section`](../model/section.md).
 
 | Functions | |
 | :--- | :--- |
+| [`own_segment`](#own_segment) | how many bytes at the start of the name `name` spell a segment no class of `r` loads in, which an object gave its section of its own, zero for none |
 | [`gather_of`](#gather_of) | the place among the gathers of `r` of the row that takes a section named `name`, plus one, zero where none does |
 | [`joined`](#joined-1) | the output section kind a section of kind `k` lays into under `r`, and whether it follows that kind's own sections of an equal order key |
 | [`class_taking`](#class_taking) | the class of `r` that takes a section of the flags `flags` laid into an output section of the kind `k` joins, none when no class does |
@@ -113,7 +114,7 @@ how a format lays an image out
 | `stem_count` | `usize` | how many |
 | `joint` | `u8` | the byte that follows a stem in a longer name |
 | `cut` | `u8` | the byte that splits a name into its output section's name and the key that orders it there, zero where none does |
-| `segment_join` | `u8` | the byte between the segment and the section of a name that spells both, zero where a name spells no segment. a name without it lands under the segment its class loads in, so it joins the output section of a name that states that segment |
+| `segment_join` | `u8` | the byte between the segment and the section of a name that spells both, zero where a name spells no segment. a name without it lands under the segment its class loads in, so it joins the output section of a name that states that segment. a name that spells a segment no class loads in gives its section a segment of that name |
 | `gathers` | `*Gather` | the sections laid into an output section their own name and kind do not give, behind its own, each row's behind those of the row ahead of it. the row of the longest start takes a section |
 | `gather_count` | `usize` | how many |
 | `classes` | `*Class` | the classes of output sections, disjoint |
@@ -240,6 +241,15 @@ how a segment opens in the file where a loader maps the image
 | `paged` |  | on a page in the file and in memory, as the Mach-O kernel and dyld map a segment |
 
 ## Functions
+
+### own_segment
+
+```mach
+pub fun own_segment(r: *Rules, name: View) usize
+```
+
+how many bytes at the start of the name `name` spell a segment no class of
+`r` loads in, which an object gave its section of its own, zero for none
 
 ### gather_of
 
