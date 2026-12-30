@@ -34,7 +34,7 @@ each with the variables declared in it and the scopes within it: a block of
 the source is a DW_TAG_lexical_block and an inlining a
 DW_TAG_inlined_subroutine, each over the ranges of its code. a block with no
 variable in or under it is left out, its inlinings written where it lies, and
-a function of no variable and no inlining has no children. a callee's
+a function or inlining with neither has no children. a callee's
 abstract entry holds its own variables that the unit has a copy of, in its
 own blocks. an inlined copy names that variable by DW_AT_abstract_origin and
 states its location alone, and so does a copied block with its ranges.
