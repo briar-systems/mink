@@ -9,6 +9,12 @@ Each release groups its entries under `Added`, `Changed`, `Deprecated`, `Removed
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-30
+
+### Fixed
+
+- In DWARF, an inlined call with no variables or nested calls no longer declares an empty list of children. `llvm-dwarfdump --verify` warned about those entries (#921).
+
 ## [0.12.0] - 2026-12-29
 
 ### Added
